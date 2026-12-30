@@ -4,6 +4,17 @@ All notable changes to the Portfolio Collector add-on are documented here.
 
 ---
 
+## [3.0.4] — 2026-12-30
+
+### Fixed
+- **Pie update with no goal** — a null `goal` is now sent as `0`, because
+  T212's pie-update endpoint rejects null.
+- **Pie update end date** — `endDate` is now sent as UTC with a `Z` suffix,
+  because T212 can reject the timezone offset it returns. Unparseable dates
+  are omitted and logged.
+
+---
+
 ## [2.9.12] — 2026-05-14
 
 ### Fixed
