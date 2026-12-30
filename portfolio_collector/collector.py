@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Portfolio Collector — Home Assistant Add-on v3.0.3
+Portfolio Collector — Home Assistant Add-on v3.0.4
 ===================================================
 Monitors a Trading 212 portfolio, computing drift from target weights,
 scoring momentum, benchmarking against major indices, and suggesting
 rebalance trades for manual approval in Home Assistant.
 
-v3.0.3 Release
+v3.0.4 Release
 ──────────────
 NEW FEATURES:
   • Setup wizard endpoint (/api/setup-status) — guides new users through
@@ -238,7 +238,7 @@ _T212_EXCHANGE_MAP: list[tuple[str, str]] = [
     ("_US_EQ",   ""),
 ]
 
-app = FastAPI(title="Portfolio Collector", version="3.0.3")
+app = FastAPI(title="Portfolio Collector", version="3.0.4")
 
 
 # ── Ticker utilities ──────────────────────────────────────────────────────────
@@ -2126,7 +2126,7 @@ def compute_snapshot() -> dict:
 
     return {
         "as_of":                as_of,
-    "collector_version":    "3.0.3",
+    "collector_version":    "3.0.4",
         "weight_mode":          cfg.get("weight_mode", "stored"),
         "portfolio_phase":      cfg.get("portfolio_phase", "Momentum-Chill"),
         "risk_score":           int(risk_score),
@@ -2499,7 +2499,7 @@ def health():
     return {
         "status":           "ok",
         "utc":              datetime.now(timezone.utc).isoformat(),
-    "version":          "3.0.3",
+    "version":          "3.0.4",
         "t212_base":        opts.get("t212_base", "https://demo.trading212.com"),
         "demo_mode":        "demo" in opts.get("t212_base", "demo"),
         "phase":            opts.get("portfolio_phase", "Momentum-Max"),
@@ -3104,6 +3104,24 @@ def _fetch_pie_detail(cfg: dict, pie_id: int) -> dict:
     return r.json()
 
 
+def _normalise_pie_end_date(value) -> str | None:
+    """Convert a pie endDate to UTC ISO 8601 (`...Z`), or None if unusable.
+
+    T212 returns offsets such as `+03:00` that its update endpoint can reject.
+    """
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        log.warning(f"Omitting unparseable pie endDate: {value!r}")
+        return None
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def _push_target_shares_to_pie(cfg: dict, pie_id: int, target_shares: dict[str, float]) -> dict:
     """Update a T212 pie's `instrumentShares` to match `target_shares`.
 
@@ -3111,7 +3129,8 @@ def _push_target_shares_to_pie(cfg: dict, pie_id: int, target_shares: dict[str, 
     values are decimal fractions that MUST sum to 1.0 (T212 rejects otherwise).
 
     Pie metadata (name, icon, goal, dividendCashAction, endDate) is preserved
-    from the current pie state so the user's settings survive untouched.
+    from the current pie state, apart from the name's version suffix. A null
+    goal is sent as 0, and endDate is sent as UTC or omitted if unusable.
     """
     detail   = _fetch_pie_detail(cfg, pie_id)
     settings = detail.get("settings", {})
@@ -3128,11 +3147,13 @@ def _push_target_shares_to_pie(cfg: dict, pie_id: int, target_shares: dict[str, 
     body = {
         "name":               new_name,
         "icon":               settings.get("icon"),
-        "goal":               settings.get("goal", 0),
+        "goal":               settings.get("goal") or 0,
         "dividendCashAction": settings.get("dividendCashAction", "REINVEST"),
-        "endDate":            settings.get("endDate"),
         "instrumentShares":   target_shares,
     }
+    end_date = _normalise_pie_end_date(settings.get("endDate"))
+    if end_date:
+        body["endDate"] = end_date
     log.info(f"Updating pie {pie_id} name '{current_name}' → '{new_name}' with "
              f"{len(target_shares)} instrument shares (sum={sum(target_shares.values()):.4f})")
     r = requests.post(
@@ -3703,7 +3724,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
     # Always advertise the running collector version so HA sensors / dashboards
     # can confirm the add-on actually upgraded after a Supervisor update.
-    d["collector_version"] = "3.0.3"
+    d["collector_version"] = "3.0.4"
     for f in ["positions_json", "benchmarks_json", "drift_json", "momentum_json", "suggested_actions"]:
         key = f.replace("_json", "")
         d[key] = json.loads(d.pop(f) or ("[]" if f == "suggested_actions" else "{}"))
@@ -3745,7 +3766,7 @@ if __name__ == "__main__":
     # and ensures the /groups page works behind the ingress proxy.
     ingress_path = os.getenv("INGRESS_PATH", "")
     log.info(
-    f"Portfolio Collector v3.0.3 — phase={cfg['portfolio_phase']} — "
+    f"Portfolio Collector v3.0.4 — phase={cfg['portfolio_phase']} — "
         f"weight_mode={cfg['weight_mode']} — "
         f"DB: {DB_PATH} — T212: {cfg['t212_base']} — ingress={ingress_path or 'none'}"
     )
