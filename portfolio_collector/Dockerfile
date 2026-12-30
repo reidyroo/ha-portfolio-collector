@@ -10,7 +10,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY collector.py .
+COPY collector.py performance.py ./
 COPY run.sh /run.sh
 
 # Fix Windows CRLF line endings (file was authored on Windows)

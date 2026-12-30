@@ -5,7 +5,7 @@ description: >
   scores momentum, benchmarks against MSCI World / S&P 500 / FTSE 100 / DOW / VIX,
   and suggests rebalance trades for manual approval. No holdings list required —
   T212 is the source of truth.
-version: "3.0.4"
+version: "3.1.0"
 slug: portfolio_collector
 init: false
 url: "https://github.com/YOUR_GITHUB_USERNAME/ha-portfolio-collector"
@@ -34,6 +34,10 @@ options:
   # Date your portfolio was first purchased (anchors benchmark comparisons)
   # Format: YYYY-MM-DD
   purchase_date: "2026-04-07"
+
+  # Benchmark your deposits are compared against. The default is a FTSE
+  # All-World fund, accumulating and priced in GBP (Yahoo Finance symbol).
+  benchmark_symbol: "VWRP.L"
 
   # Rebalance guard-rails
   drift_threshold_pct: 15
@@ -119,6 +123,7 @@ schema:
   t212_token: str
   t212_base: str
   purchase_date: str
+  benchmark_symbol: str?
   drift_threshold_pct: int
   vix_high_threshold: int
   vix_extreme_threshold: int

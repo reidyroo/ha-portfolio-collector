@@ -16,4 +16,10 @@ After editing, verify with:
 ```
 grep -r "x.y.z" config.yaml portfolio_collector/config.yaml portfolio_collector/collector.py
 ```
-All four (actually five) lines must match before committing.
+All four (actually five) lines must match before committing. Both changelogs need an entry too.
+
+## Tests
+
+Run `pytest -q` before committing (needs `portfolio_collector/requirements.txt` plus `pytest`,
+`httpx` and `pyyaml`). GitHub runs the same tests on every pull request. New Python modules must be added to
+the `COPY` line in `portfolio_collector/Dockerfile`.

@@ -220,8 +220,8 @@ The table at the bottom of the view shows the current state of every holding —
 unassigned rows are highlighted 🟡 with a count summary.
 
 Everything stays within HA's auth boundary — no external URL, no DNS or firewall
-accommodation needed. The legacy `/groups` HTML endpoint on the add-on still works
-(`http://<HA-IP>:8000/groups`) for power users / curl, but is no longer the supported path.
+accommodation needed. Since v3.1 the add-on only accepts connections from the Home
+Assistant machine itself, so `http://<HA-IP>:8000` can't be opened from other devices.
 
 Until at least one instrument has a group, group-based weight derivation falls back to
 treating everything as `global_beta`.
@@ -546,6 +546,7 @@ All editable in the add-on Configuration tab.
 |---|---|
 | `t212_token` | Base64-encoded `keyId:secret` from T212 |
 | `t212_base` | `https://demo.trading212.com` (paper) or `https://live.trading212.com` |
+| `benchmark_symbol` | Yahoo Finance symbol your deposits are compared with. Default `VWRP.L` (FTSE All-World, accumulating, GBP) |
 | `purchase_date` | Anchors benchmark "since-purchase" returns. Format: `YYYY-MM-DD` |
 
 ### Phase + weight mode
@@ -576,10 +577,10 @@ Five views, accessible from the Investment Monitor sidebar entry:
 
 | View | Contents |
 |---|---|
-| **Overview** | Portfolio Health gauge + state, Health Breakdown table (4 sub-scores + drivers + rebalance alert), Portfolio Summary glance (value / return / cash / VIX), Allocation by Group table, Group donut chart, Portfolio Value 90d chart, Return History 90d chart (portfolio vs benchmarks) |
+| **Overview** | You vs FTSE All-World (including the benchmark twin), possible deposits to confirm, Portfolio Health gauge + state, Health Breakdown table (4 sub-scores + drivers + rebalance alert), Portfolio Summary glance (value / return / cash / VIX), Allocation by Group table, Group donut chart, Portfolio Value 90d chart, Return History 90d chart (portfolio vs benchmarks) |
 | **Holdings** | Holdings table (group / symbol / actual % / target % / drift % / P&L % / value), Momentum & Signal Scores table |
 | **Rebalance** | Status glance (rebalance signal / VIX regime / VIX / snapshot age), Active Phase summary, Rebalance Reason, Trade Plan table, Controls (phase selector / drift threshold / live mode / approve), Dynamic Risk Score slider, Cooldown override buttons, Action buttons (Run Snapshot / Dry Run / Reset Cooldown / Refresh Catalog / Sync T212 Targets) |
-| **Benchmarks** | Alpha History 90d chart (vs S&P 500 / MSCI World), VIX 90d chart, Returns Since Purchase glance |
+| **Benchmarks** | Lead over FTSE All-World, VIX, returns since the first snapshot |
 | **Groups** | Assign Group form (instrument + group dropdowns + Apply button), Current assignments table |
 
 ### Portfolio Health Score
@@ -588,7 +589,7 @@ A composite 0–100 score computed entirely from HA template sensors (no backend
 
 | Sub-score | Weight | Formula |
 |---|:---:|---|
-| Return Edge | 35% | `clamp(alpha_vs_MSCI × 5 + 50, 0, 100)` — alpha 0 = 50, +10% alpha = 100 |
+| Return Edge | 35% | `clamp(lead_over_benchmark × 5 + 50, 0, 100)` — lead 0 = 50, +10% alpha = 100 |
 | Resilience | 25% | `clamp(100 + drawdown_pct × 3, 0, 100)` — drawdown −10% = 70 |
 | Drift Discipline | 20% | `clamp(100 − total_group_drift × 4, 0, 100)` |
 | Momentum Quality | 20% | `clamp(avg_signal_score × 500 + 50, 0, 100)` |
@@ -611,10 +612,14 @@ The add-on serves a REST API on port 8000.
 | `GET` | `/api/snapshots?summary=true` | Lightweight: just `as_of` + `portfolio_value` |
 | `DELETE` | `/api/snapshots` | Delete snapshots by filter — see [Database management](#database-management-via-api) |
 | `POST` | `/api/snapshots/anchor` | Insert/update a value-only anchor row to pin the return baseline |
-| `POST` | `/api/snapshots/backfill-returns` | Recompute all historical `portfolio_return_pct` from the earliest snapshot |
+| `POST` | `/api/snapshots/backfill-returns` | Recalculate all historical returns from the deposit ledger |
+| `GET` | `/api/performance` | Returns against the benchmark, deposits and full history |
+| `GET` / `POST` | `/api/cash-flows` | List deposits, or record one: `{"date": "2026-05-01", "amount": 200}` |
+| `DELETE` | `/api/cash-flows/{id}` | Delete an entry you recorded |
+| `POST` | `/api/cash-flows/confirm` or `/dismiss` | Answer "was this a deposit?": `{"expected_total": 200}` |
 | `GET` | `/api/benchmarks?days=N` | Benchmark history |
 | `POST` | `/api/collect` | Run a full snapshot now |
-| `POST` | `/api/approve/{as_of}` | Approve rebalance; `?execute=true` places live orders |
+| `POST` | `/api/approve/{as_of}` | Approve rebalance; `?execute=true` sends orders, once, and needs the exact `as_of` |
 | `POST` | `/api/reset-cooldown` | Clear the rebalance cooldown |
 | `POST` | `/api/set-phase` | Body `{"phase":"Momentum-Chill"}`; writes to options.json |
 | `POST` | `/api/set-risk-score` | Body `{"risk_score": 75}`; live-tune dynamic mode |
@@ -628,14 +633,43 @@ The add-on serves a REST API on port 8000.
 | `GET` | `/api/t212/positions` | Pass-through of raw T212 portfolio positions |
 | `GET` | `/api/t212/pies` | List all T212 auto-invest pies on the account |
 | `GET` | `/api/t212/pie/{pie_id}` | Full pie detail including current `instrumentShares` |
-| `POST` | `/api/push-to-pie` | Manually push latest snapshot weights to the active pie |
+| `POST` | `/api/push-to-pie` | `{"preview": true}` shows the pie update; `{"as_of": "..."}` sends that plan |
 | `GET` | `/api/catalog/status` | Catalog cache age + count |
 | `POST` | `/api/catalog/refresh` | Force catalog re-fetch |
 | `GET` | `/api/last-good-targets` | Inspect the validator's recovery baseline |
 
 ---
 
+## Deposits and performance
+
+Returns leave out money you add or take away, so regular saving doesn't distort them.
+
+| Figure | Meaning |
+|---|---|
+| **Strategy return** | Time-weighted: how the investments did. Compare this with the benchmark |
+| **Your money** | Money-weighted: what your pounds earned, given when you paid them in |
+| **Benchmark twin** | What the same deposits would be worth in FTSE All-World |
+
+Deposits are imported from Trading 212 at each snapshot. If it doesn't report one
+(practice-account top-ups may not appear), the Overview tab asks "Was this a deposit?".
+Large dividends can trigger the same question: answer "No, it's a gain or loss".
+To record one yourself:
+
+```bash
+curl -X POST http://localhost:8000/api/cash-flows \
+  -H "Content-Type: application/json" -d '{"date": "2026-05-01", "amount": 200}'
+```
+
+Money paid in before the first snapshot is already part of the starting value.
+
+---
+
 ## T212 Auto-Invest Pie workflow
+
+> Trading 212 has deprecated its Pies API, and v4 will drop pie support. To move
+> across, take the holdings out of the pie in the Trading 212 app. The collector
+> switches to direct orders once the pie is empty. Plans that involve shares both inside
+> and outside a pie are blocked.
 
 If your entire portfolio is held inside a T212 auto-invest pie, direct market orders on
 those instruments are rejected by T212. The collector detects this automatically and switches
@@ -647,7 +681,7 @@ placing orders.
 1. At snapshot time, `pie_detected` is set in the snapshot metadata. The dashboard shows
    **execution_mode: pie** and displays the pie ID.
 2. When you approve a rebalance with **execute=true**, the collector:
-   - Converts the suggested trade weights into normalised `instrumentShares` (must sum to 1.0)
+   - Sends the whole-percent `instrumentShares` stored with the plan (shown on the dashboard)
    - Calls `PUT /api/v0/equity/pies/{pie_id}` with the new shares **and** an incremented
      version suffix in the pie name (e.g. `"My Portfolio v3"`)
    - The name increment is a T212 API workaround — without a payload change beyond
@@ -675,7 +709,7 @@ curl -s http://localhost:8000/api/t212/pie/<pie_id> | python3 -m json.tool
 curl -X POST http://localhost:8000/api/collect
 
 # 5. Review trade plan on the dashboard Rebalance tab, then approve + execute:
-curl -X POST "http://localhost:8000/api/approve/latest?execute=true"
+curl -X POST "http://localhost:8000/api/approve/<as_of>?execute=true"
 
 # 6. Verify the pie was updated (name should have incremented)
 curl -s http://localhost:8000/api/t212/pie/<pie_id> | python3 -c "
@@ -685,8 +719,8 @@ for t, s in d.get('instrumentShares', {}).items():
     print(f'  {t}: {s:.4f}')
 "
 
-# 7. Manually push weights without a full rebalance approval (emergency / test)
-curl -X POST http://localhost:8000/api/push-to-pie
+# 7. Preview the exact pie shares without sending anything
+curl -X POST http://localhost:8000/api/push-to-pie -H "Content-Type: application/json" -d '{"preview": true}'
 ```
 
 ### Configuration options
