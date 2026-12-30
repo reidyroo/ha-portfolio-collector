@@ -15,14 +15,15 @@
   - snapshot payload attributes consumed by HA: `collector_version`, `positions`, `group_summary`, `drift_rel`, `effective_risk`, `cooldown_override_reason`, `approved`, `rebalance_needed`.
 - Project-specific HA patterns:
   - `input_select.portfolio_assign_instrument` holds values like `SYMBOL (TICKER)` and the package extracts the canonical ticker with `split('(')[1].split(')')[0] | urlencode`.
-  - dashboard automation uses `latest` in the approval URL to avoid stale HA sensor cache issues.
+  - approval sends the `as_of` shown on the dashboard; the collector refuses `latest` or replaced plans when executing.
   - the YAML package/dashboard are intentionally local-loopback only; no external URL or LAN rewrite is required for the dashboard.
+- Deposit-aware returns live in `portfolio_collector/performance.py` (pure functions); the ledger is the `cash_flows` table.
 - Trading 212 auto-invest pies are a special case: the collector detects pie accounts and will update pie `instrumentShares` instead of placing direct instrument orders unless `force_direct_orders_when_pie` is explicitly enabled.
 - Version bump workflow:
   - update `version` in `config.yaml` and `portfolio_collector/config.yaml`
   - update `portfolio_collector/collector.py` version references in the top docstring, the `collector_version` injection, and the startup log
   - verify all version occurrences match before committing; `CLAUDE.md` lists the source files.
-- There is no dedicated automated test suite in this repository. Use HA Supervisor rebuild/restart flows, `curl -s http://localhost:8000/api/health`, and `sync_portfolio_files.sh` for validation.
+- Run `pytest -q` for the automated tests. For live validation use HA Supervisor rebuild/restart flows, `curl -s http://localhost:8000/api/health`, and `sync_portfolio_files.sh` for validation.
 - Debugging and validation commands:
   - `curl -s http://localhost:8000/api/health` to confirm the add-on is running and to verify the reported version.
   - `curl -X POST http://localhost:8000/api/collect` to force a snapshot and refresh the HA REST sensors.

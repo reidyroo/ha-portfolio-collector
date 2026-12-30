@@ -10,6 +10,64 @@ views:
     type: masonry
     cards:
 
+      # ── You against the benchmark ─────────────────────────────────────────
+      - type: markdown
+        title: You vs FTSE All-World
+        content: |
+          {% set v = states('sensor.portfolio_value') | float(0) %}
+          {% if has_value('sensor.benchmark_twin_value') %}
+          {% set ahead = states('sensor.portfolio_ahead_of_benchmark') | float(0) %}
+          {{ '🟢' if ahead >= 0 else '🔴' }} You have **£{{ '{:,.0f}'.format(v) }}**. The same deposits in FTSE All-World
+          would be **£{{ '{:,.0f}'.format(states('sensor.benchmark_twin_value') | float) }}**, so you're
+          **£{{ '{:,.0f}'.format(ahead | abs) }} {{ 'ahead' if ahead >= 0 else 'behind' }}**.
+          {% else %}
+          *The benchmark appears after the next snapshot.*
+          {% endif %}
+
+          | | Return |
+          |---|---:|
+          | Your strategy (deposits removed) | {{ states('sensor.portfolio_return') }}% |
+          | FTSE All-World, in pounds | {{ states('sensor.benchmark_return') }}% |
+          | Your money (by when you paid in) | {{ states('sensor.portfolio_money_weighted_return') }}% |
+
+          *Net deposits since the first snapshot: £{{ '{:,.0f}'.format(state_attr('sensor.portfolio_value', 'net_deposits') | float(0)) }}*
+
+      # ── Possible deposits to confirm ──────────────────────────────────────
+      - type: conditional
+        conditions:
+          - entity: binary_sensor.portfolio_deposit_question
+            state: "on"
+        card:
+          type: vertical-stack
+          cards:
+            - type: markdown
+              title: Was this a deposit?
+              content: |
+                These changes aren't explained by prices or trades. Until you answer,
+                they count as returns.
+
+                {% for c in state_attr('sensor.portfolio_value', 'pending_cash_changes') or [] -%}
+                - **{{ c.date }}**: £{{ '{:,.2f}'.format(c.amount) }}
+                {% endfor %}
+            - type: horizontal-stack
+              cards:
+                - type: button
+                  name: "Yes, I moved this money"
+                  icon: mdi:cash-check
+                  tap_action:
+                    action: call-service
+                    service: rest_command.confirm_portfolio_deposits
+                    confirmation:
+                      text: Record every change listed as money you paid in or took out?
+                - type: button
+                  name: "No, it's a gain or loss"
+                  icon: mdi:chart-line
+                  tap_action:
+                    action: call-service
+                    service: rest_command.dismiss_portfolio_deposits
+                    confirmation:
+                      text: Count every change listed as investment performance?
+
       # ── Health gauge + state ──────────────────────────────────────────────
       - type: horizontal-stack
         cards:
@@ -34,7 +92,7 @@ views:
         content: |
           | Component | Score | Driver |
           |-----------|:-----:|--------|
-          | Return Edge (35%) | **{{ states('sensor.portfolio_health_return_edge') | float | int }}**/100 | Alpha vs MSCI: {% set a = states('sensor.portfolio_alpha_msci') | float(0) %}{% if a >= 0 %}+{% endif %}{{ a | round(1) }}% |
+          | Return Edge (35%) | **{{ states('sensor.portfolio_health_return_edge') | float | int }}**/100 | Against FTSE All-World: {% set a = states('sensor.portfolio_benchmark_edge') | float(0) %}{% if a >= 0 %}+{% endif %}{{ a | round(1) }}% |
           | Resilience (25%) | **{{ states('sensor.portfolio_health_resilience') | float | int }}**/100 | Drawdown: {{ state_attr('sensor.portfolio_value', 'drawdown_pct') | float(0) | round(1) }}% |
           | Drift Discipline (20%) | **{{ states('sensor.portfolio_health_drift_discipline') | float | int }}**/100 | {% set sn = state_attr('sensor.portfolio_snapshot', 'group_summary') %}{% if sn %}{% set ns = namespace(d=0) %}{% for g in ['momentum_core','global_beta','regional_satellite','defensive','optional_factor'] %}{% if g in sn %}{% set ns.d = ns.d + ((sn[g].actual_wt - sn[g].target_wt) | abs) %}{% endif %}{% endfor %}Group drift total: {{ ns.d | round(1) }}pp{% else %}—{% endif %} |
           | Momentum Quality (20%) | **{{ states('sensor.portfolio_health_momentum_quality') | float | int }}**/100 | Regime: {{ states('sensor.vix_regime') }} · VIX {{ states('sensor.vix_level') | float(0) | round(1) }} |
@@ -52,7 +110,7 @@ views:
           - entity: sensor.portfolio_value
             name: Value (GBP)
           - entity: sensor.portfolio_return
-            name: Total Return %
+            name: Strategy Return %
           - entity: sensor.portfolio_cash
             name: Free Cash
           - entity: sensor.vix_level
@@ -185,21 +243,9 @@ views:
               name: Portfolio
               color: "#00E676"
               stroke_width: 3
-            - entity: sensor.msci_world_return_1m
-              name: MSCI World
+            - entity: sensor.benchmark_return
+              name: FTSE All-World
               color: "#40C4FF"
-              stroke_width: 2
-            - entity: sensor.sp500_return_1m
-              name: S&P 500
-              color: "#FFB300"
-              stroke_width: 2
-            - entity: sensor.ftse100_return_1m
-              name: FTSE 100
-              color: "#E040FB"
-              stroke_width: 2
-            - entity: sensor.dow_return_1m
-              name: DOW
-              color: "#FF5252"
               stroke_width: 2
 
       - type: conditional
@@ -221,21 +267,9 @@ views:
               name: Portfolio
               color: "#00E676"
               stroke_width: 3
-            - entity: sensor.msci_world_return_1m
-              name: MSCI World
+            - entity: sensor.benchmark_return
+              name: FTSE All-World
               color: "#40C4FF"
-              stroke_width: 2
-            - entity: sensor.sp500_return_1m
-              name: S&P 500
-              color: "#FFB300"
-              stroke_width: 2
-            - entity: sensor.ftse100_return_1m
-              name: FTSE 100
-              color: "#E040FB"
-              stroke_width: 2
-            - entity: sensor.dow_return_1m
-              name: DOW
-              color: "#FF5252"
               stroke_width: 2
 
 
@@ -492,19 +526,23 @@ views:
       # ── Pie controls ──────────────────────────────────────────────────────
       - type: conditional
         conditions:
-          - entity: sensor.portfolio_value
-            attribute: pie_detected
-            state: true
+          - entity: binary_sensor.portfolio_holdings_in_pie
+            state: "on"
         card:
           type: vertical-stack
           cards:
             - type: markdown
               content: |
-                ### 🥧 Pie Execution
-                All your positions are inside T212 pie **{{ state_attr('sensor.portfolio_value', 'pie_id') }}**.
-                Direct market orders don't work for pie holdings. Approving trades
-                will automatically update the pie's target shares unless
-                `force_direct_orders_when_pie` is enabled.
+                ### 🥧 Moving out of the pie
+                {{ state_attr('sensor.portfolio_value', 'holdings_in_pie') }} holdings are still inside a
+                Trading 212 pie. {% if state_attr('sensor.portfolio_value', 'execution_mode') == 'blocked' %}
+                **This plan can't run while some shares are in the pie and some are out.**
+                {% elif state_attr('sensor.portfolio_value', 'pie_shares') %}
+                Approving sends exactly these pie targets:
+
+                {% for t, s in state_attr('sensor.portfolio_value', 'pie_shares').items() -%}
+                - {{ t }}: {{ (s * 100) | round(0) | int }}%
+                {% endfor %}{% endif %}
 
 
   # ═══════════════════════════════════
@@ -524,19 +562,15 @@ views:
           type: custom:apexcharts-card
           header:
             show: true
-            title: Alpha History (30d) (%)
+            title: Ahead of FTSE All-World (30d) (%)
             show_states: true
           graph_span: 30d
           apex_config:
             xaxis:
               tickAmount: 6
           series:
-            - entity: sensor.portfolio_alpha_sp500
-              name: vs S&P 500
-              color: "#FFB300"
-              stroke_width: 3
-            - entity: sensor.portfolio_alpha_msci
-              name: vs MSCI World
+            - entity: sensor.portfolio_benchmark_edge
+              name: vs FTSE All-World
               color: "#40C4FF"
               stroke_width: 3
 
@@ -548,19 +582,15 @@ views:
           type: custom:apexcharts-card
           header:
             show: true
-            title: Alpha History (90d) (%)
+            title: Ahead of FTSE All-World (90d) (%)
             show_states: true
           graph_span: 90d
           apex_config:
             xaxis:
               tickAmount: 6
           series:
-            - entity: sensor.portfolio_alpha_sp500
-              name: vs S&P 500
-              color: "#FFB300"
-              stroke_width: 3
-            - entity: sensor.portfolio_alpha_msci
-              name: vs MSCI World
+            - entity: sensor.portfolio_benchmark_edge
+              name: vs FTSE All-World
               color: "#40C4FF"
               stroke_width: 3
 
@@ -609,20 +639,22 @@ views:
               opacity: 0.55
 
       - type: glance
-        title: Returns Since Purchase (%)
+        title: Returns Since First Snapshot (%)
         show_state: true
         show_name: true
         entities:
           - entity: sensor.portfolio_return
             name: Portfolio
+          - entity: sensor.benchmark_return
+            name: FTSE All-World
           - entity: sensor.msci_world_return_since_purchase
-            name: MSCI World
+            name: MSCI World ($)
           - entity: sensor.sp500_return_since_purchase
-            name: S&P 500
+            name: S&P 500 ($, no dividends)
           - entity: sensor.ftse100_return_since_purchase
-            name: FTSE 100
+            name: FTSE 100 (no dividends)
           - entity: sensor.dow_return_since_purchase
-            name: DOW
+            name: DOW ($, no dividends)
 
 
   # ═══════════════════════════════════

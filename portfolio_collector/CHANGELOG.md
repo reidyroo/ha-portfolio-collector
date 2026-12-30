@@ -4,6 +4,53 @@ All notable changes to the Portfolio Collector add-on are documented here.
 
 ---
 
+## [3.1.0] — 2026-12-30
+
+Returns you can trust, and safer trading. **Update the add-on and re-sync
+`packages/portfolio.yaml` and `lovelace/dashboard.yaml` together**: the old
+package approves "latest", which v3.1 refuses to execute.
+
+### Added
+- **Deposit ledger** — deposits and withdrawals are imported from Trading 212.
+  Changes it doesn't report are shown as "Was this a deposit?" to confirm.
+- **Benchmark twin** — what the same deposits would be worth in FTSE All-World
+  (`VWRP.L`: accumulating, in GBP). Change it with `benchmark_symbol`.
+- **Money-weighted return**, `/api/performance` and `/api/cash-flows`.
+- Automated tests, run on every pull request.
+
+### Fixed
+- **Deposits counted as profit.** Returns are now time-weighted and existing
+  history is recalculated. The old database is kept as
+  `/data/portfolio.db.pre-v3.1.bak`.
+- **Deposits hid falls** and looked like rallies to the defensive rules.
+- **Pie updates sent different weights** from the plan on screen.
+- **Pie updates never started the cooldown.**
+- **Extreme VIX blocked all trades.** It now blocks adding risk only.
+- **A timed-out order was resent** under other tickers, which could trade
+  twice. The batch now stops and asks you to check Trading 212.
+- **A failed cash lookup counted as £0.** The snapshot is now abandoned.
+- Cash inside pies is included in the portfolio value.
+
+### Changed
+- Executing needs the exact plan you reviewed. Each plan works once and
+  expires after 96 hours.
+- **The API only accepts connections from the Home Assistant machine.**
+  `http://<HA-IP>:8000` no longer works from other devices.
+- `/api/push-to-pie` previews, or sends a plan by its `as_of`.
+
+---
+
+## [3.0.4] — 2026-12-30
+
+### Fixed
+- **Pie update with no goal** — a null `goal` is now sent as `0`, because
+  T212's pie-update endpoint rejects null.
+- **Pie update end date** — `endDate` is now sent as UTC with a `Z` suffix,
+  because T212 can reject the timezone offset it returns. Unparseable dates
+  are omitted and logged.
+
+---
+
 ## [2.9.12] — 2026-05-14
 
 ### Fixed

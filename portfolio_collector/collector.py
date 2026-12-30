@@ -1,42 +1,18 @@
 #!/usr/bin/env python3
 """
-Portfolio Collector — Home Assistant Add-on v3.0.3
+Portfolio Collector — Home Assistant Add-on v3.1.0
 ===================================================
 Monitors a Trading 212 portfolio, computing drift from target weights,
 scoring momentum, benchmarking against major indices, and suggesting
 rebalance trades for manual approval in Home Assistant.
 
-v3.0.3 Release
+v3.1.0 Release
 ──────────────
-NEW FEATURES:
-  • Setup wizard endpoint (/api/setup-status) — guides new users through
-    onboarding with step-by-step checklist (token, collect, groups, phase, approve)
-  • T212 token helper (/api/helpers/encode-t212-token) — safely encode credentials
-    for the add-on options form without manual Base64 work
-  • Chart timespan endpoints:
-    - /api/charts/30d — last 30 days (for sparse new portfolios)
-    - /api/charts/benchmark-comparison — portfolio vs MSCI/S&P500/VIX over N days
-    - /api/charts/group-allocation-history — dynamic group weighting history
-  • Dashboard-ready data endpoints eliminate manual filtering logic
-
-IMPROVEMENTS:
-  • Simplified onboarding UX for new users — no more guessing what to do next
-  • Better charting flexibility — toggle 30/90-day views dynamically
-  • Benchmark comparison charts for performance vs indices
-  • Historical group allocation visibility (dynamic mode only)
-
-FIXES:
-  • Improved error messages in setup flow
-  • Added progress tracking (e.g. "3/5 groups assigned")
-  • Better fallback handling when first snapshot exists
-
-BREAKING CHANGES:
-  None — fully backwards compatible. Legacy endpoints unchanged.
-
-MIGRATION NOTES:
-  After upgrading, call GET /api/setup-status to see your current setup progress.
-  New dashboard users should use /api/charts/30d instead of /api/snapshots for
-  the first month to reduce chart sparsity.
+  • Returns exclude deposits, using a ledger of money paid in and taken out
+  • Benchmark twin: the same deposits invested in FTSE All-World, in GBP
+  • A plan can be executed once, only by its exact as_of, and as shown
+  • Extreme VIX blocks adding risk but no longer blocks reducing it
+  • The API listens on this machine only (127.0.0.1)
 
 T212 is the source of truth — no holdings list in config.  Positions are
 fetched live on every snapshot; instruments are matched via the T212
@@ -57,6 +33,9 @@ POST /api/collect                        Run a full snapshot now
 POST /api/approve/{as_of}               Approve rebalance; ?execute=true places orders
 POST /api/reset-cooldown                 Clear rebalance cooldown after failed execution
 POST /api/set-phase                      Apply a named portfolio phase preset
+GET  /api/performance                    Returns vs benchmark, deposits, history
+GET/POST /api/cash-flows                 List or record deposits and withdrawals
+POST /api/cash-flows/confirm|dismiss     Answer "was this a deposit?"
 GET  /api/groups                         List all instrument group assignments
 POST /api/groups/{ticker}               Set group for an instrument {"group": "..."}
 GET  /api/setup-status                   New user onboarding checklist (NEW)
@@ -73,8 +52,9 @@ import re
 import sqlite3
 import time
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
+from urllib.parse import parse_qsl, urlsplit
 
 import numpy as np
 import pandas as pd
@@ -84,6 +64,8 @@ import yfinance as yf
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+import performance as perf
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -92,6 +74,18 @@ log = logging.getLogger(__name__)
 DB_PATH      = os.getenv("PORT_DB", "/data/portfolio.db")
 PORT         = int(os.getenv("PORT", "8000"))
 OPTIONS_PATH = "/data/options.json"
+
+# Only Home Assistant itself (host network) may reach the API: it can place
+# trades and has no login of its own.
+BIND_HOST    = os.getenv("BIND_HOST", "127.0.0.1")
+
+# FTSE All-World, accumulating and priced in GBP, so dividends and currency
+# are included just as they are in the portfolio.
+DEFAULT_BENCHMARK = "VWRP.L"
+
+# An approved plan can only be executed while it is reasonably fresh.
+# Four days lets a Friday-evening plan be approved on Monday or Tuesday.
+PLAN_MAX_AGE_HOURS = 96
 
 # ── ETF group definitions ─────────────────────────────────────────────────────
 GROUP_ALLOCATIONS: dict[str, float] = {
@@ -238,7 +232,7 @@ _T212_EXCHANGE_MAP: list[tuple[str, str]] = [
     ("_US_EQ",   ""),
 ]
 
-app = FastAPI(title="Portfolio Collector", version="3.0.3")
+app = FastAPI(title="Portfolio Collector", version="3.1.0")
 
 
 # ── Ticker utilities ──────────────────────────────────────────────────────────
@@ -408,8 +402,25 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 
+def _backup_before_v31(conn: sqlite3.Connection) -> None:
+    """Copy the database once, before v3.1 recalculates the return history."""
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(snapshots)")}
+    if not columns or "benchmark_twin_value" in columns:
+        return
+    backup_path = f"{DB_PATH}.pre-v3.1.bak"
+    if os.path.exists(backup_path):
+        return
+    target = sqlite3.connect(backup_path)
+    try:
+        conn.backup(target)
+    finally:
+        target.close()
+    log.info(f"Database backed up to {backup_path}")
+
+
 def init_db():
     conn = get_db()
+    _backup_before_v31(conn)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS snapshots (
             as_of                TEXT PRIMARY KEY,
@@ -480,7 +491,42 @@ def init_db():
             value      TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
+
+        -- Money paid in (positive) or taken out (negative). Interest and fees
+        -- are performance, so they are not stored here.
+        -- source: t212 | user | confirmed | adjustment
+        CREATE TABLE IF NOT EXISTS cash_flows (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            as_of     TEXT NOT NULL,
+            amount    REAL NOT NULL,
+            source    TEXT NOT NULL,
+            reference TEXT UNIQUE,
+            note      TEXT NOT NULL DEFAULT ''
+        );
+
+        -- Unexplained value changes the user said were not deposits.
+        CREATE TABLE IF NOT EXISTS cash_flow_dismissed (
+            as_of TEXT PRIMARY KEY
+        );
+
+        CREATE TABLE IF NOT EXISTS benchmark_prices (
+            symbol TEXT NOT NULL,
+            date   TEXT NOT NULL,
+            close  REAL NOT NULL,
+            PRIMARY KEY (symbol, date)
+        );
     """)
+    # Migration (v3.1): deposit-aware performance and single-use trade plans.
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(snapshots)")}
+    for column, kind in (
+        ("money_weighted_return_pct", "REAL"),
+        ("benchmark_return_pct",      "REAL"),
+        ("benchmark_twin_value",      "REAL"),
+        ("net_deposits",              "REAL"),
+        ("execution_started_at",      "TEXT"),
+    ):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE snapshots ADD COLUMN {column} {kind}")
     # Migration: add initial_weight_pct to existing DBs that predate 2.0.3
     try:
         conn.execute("ALTER TABLE instrument_groups ADD COLUMN initial_weight_pct REAL NOT NULL DEFAULT 0")
@@ -928,28 +974,22 @@ def _round_weights_to_integers(raw: dict[str, float]) -> dict[str, int]:
     return floors
 
 
-def _pie_target_shares_from_positions(positions: list) -> dict[str, float]:
-    """Convert snapshot positions to normalized T212 pie instrument shares."""
-    raw_shares: dict[str, int] = {}
-    for p in positions:
-        if not p.get("tradeable", True):
-            continue
-        target_int = int(p.get("target_wt", 0))
-        if target_int <= 0:
-            continue
-        ticker = p.get("raw_t212_ticker") or p.get("t212_ticker")
-        raw_shares[ticker] = raw_shares.get(ticker, 0) + target_int
+def _execution_mode(positions: list, actions: list, pie_detected: bool, cfg: dict) -> str:
+    """Decide how a plan can be carried out: "direct", "pie" or "blocked".
 
-    if not raw_shares:
-        raise ValueError("Latest snapshot has no positive targets — nothing to push")
-
-    total = sum(raw_shares.values())
-    shares = {t: round(v / total, 4) for t, v in raw_shares.items()}
-    residual = round(1.0 - sum(shares.values()), 4)
-    if residual != 0:
-        biggest = max(shares, key=shares.get)
-        shares[biggest] = round(shares[biggest] + residual, 4)
-    return shares
+    T212 rejects direct orders for shares held in a pie, and a pie update can't
+    trade shares held outside it. Plans that need both are blocked.
+    """
+    if not pie_detected or cfg.get("force_direct_orders_when_pie", False):
+        return "direct"
+    if all(p.get("pie_quantity") is None for p in positions):
+        return "pie"   # T212 didn't say, so assume everything is in the pie
+    in_pie = {p["symbol"] for p in positions if float(p.get("pie_quantity") or 0) > 0}
+    traded = {a["symbol"] for a in actions}
+    if not in_pie or (traded and not traded & in_pie):
+        return "direct"
+    outside = any(float(p["quantity"]) - float(p.get("pie_quantity") or 0) > 1e-4 for p in positions)
+    return "blocked" if outside else "pie"
 
 
 def _validate_targets(positions: list) -> tuple[bool, str]:
@@ -1170,6 +1210,7 @@ def load_config() -> dict:
         "t212_token":                 opts.get("t212_token", os.getenv("T212_TOKEN", "")).strip(),
         "t212_base":                  opts.get("t212_base", os.getenv("T212_BASE", "https://demo.trading212.com")).strip(),
         "purchase_date":              opts.get("purchase_date", "2026-04-07"),
+        "benchmark_symbol":           str(opts.get("benchmark_symbol") or DEFAULT_BENCHMARK).strip(),
         "portfolio_phase":            phase,
         "drift_threshold_pct":        float(opts.get("drift_threshold_pct", 15)),
         "vix_high_threshold":         cfg_vix_high,
@@ -1228,18 +1269,174 @@ def fetch_t212_portfolio(cfg: dict) -> list:
 
 
 def fetch_t212_cash(cfg: dict) -> dict:
+    """Return {"free", "total"} cash in account currency.
+
+    `total` includes cash waiting inside pies and reserved for orders, which
+    still belongs to the portfolio. Raises 503 on failure: treating cash as
+    zero would look like a loss.
+    """
     if not cfg["t212_token"]:
-        return {"free": 0.0}
+        raise HTTPException(503, "t212_token not configured — cannot fetch cash")
+    error: Exception | None = None
+    for path in ("account/summary", "account/cash"):   # current, then legacy
+        try:
+            r = requests.get(f"{cfg['t212_base']}/api/v0/equity/{path}",
+                             headers=_t212_headers(cfg), timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            if path == "account/summary":
+                cash  = data["cash"]
+                free  = float(cash["availableToTrade"])
+                other = float(cash.get("inPies") or 0) + float(cash.get("reservedForOrders") or 0)
+            else:
+                free  = float(data["free"])
+                other = float(data.get("pieCash") or 0) + float(data.get("blocked") or 0)
+            return {"free": free, "total": free + other}
+        except Exception as exc:
+            log.warning(f"T212 {path} fetch failed: {exc}")
+            error = exc
+    raise HTTPException(503, f"T212 cash fetch failed: {error}")
+
+
+# ── Deposits and performance ──────────────────────────────────────────────────
+
+EXTERNAL_FLOW_TYPES = {"DEPOSIT", "WITHDRAW", "TRANSFER"}
+
+
+def _store_t212_flow(conn: sqlite3.Connection, item: dict) -> bool:
+    """Store one T212 transaction. Returns True if it was already known."""
+    if item.get("type") not in EXTERNAL_FLOW_TYPES:
+        return False
+    if str(item.get("currency") or "GBP").upper() != "GBP":
+        log.warning(f"Skipped non-GBP transfer {item.get('reference')} — add it as a manual deposit")
+        return False
+    amount = float(item["amount"])
+    if item["type"] == "DEPOSIT":
+        amount = abs(amount)
+    elif item["type"] == "WITHDRAW":
+        amount = -abs(amount)
+    as_of     = perf.parse_ts(item["dateTime"]).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reference = str(item.get("reference") or f"{item['type']}:{as_of}:{amount}")
+    if conn.execute("SELECT 1 FROM cash_flows WHERE reference=?", (reference,)).fetchone():
+        return True
+    # Replace the user's own record of the same deposit instead of counting it twice.
+    for row in conn.execute(
+        "SELECT id, as_of FROM cash_flows WHERE reference IS NULL AND source IN ('user','confirmed') "
+        "AND ABS(amount - ?) < 1", (amount,)
+    ).fetchall():
+        if abs((perf.parse_ts(row["as_of"]) - perf.parse_ts(as_of)).total_seconds()) <= 4 * 86400:
+            conn.execute("DELETE FROM cash_flows WHERE id=?", (row["id"],))
+            break
+    conn.execute(
+        "INSERT INTO cash_flows (as_of, amount, source, reference, note) VALUES (?,?,'t212',?,?)",
+        (as_of, amount, reference, item["type"].lower()),
+    )
+    return False
+
+
+def sync_cash_flows(cfg: dict) -> dict:
+    """Import deposits and withdrawals from T212. Never raises."""
+    conn   = get_db()
+    before = conn.execute("SELECT COUNT(*) FROM cash_flows").fetchone()[0]
+    synced = _get_runtime_flag(conn, "cash_flows_synced") == "1"
+    params: dict = {"limit": 50}
     try:
-        r = requests.get(
-            f"{cfg['t212_base']}/api/v0/equity/account/cash",
-            headers=_t212_headers(cfg), timeout=10,
-        )
-        r.raise_for_status()
-        return r.json()
+        for _ in range(10):   # 10 pages x 50, well inside 20 requests/minute
+            r = requests.get(f"{cfg['t212_base']}/api/v0/equity/history/transactions",
+                             headers=_t212_headers(cfg), params=params, timeout=15)
+            r.raise_for_status()
+            data = r.json()
+            known = [_store_t212_flow(conn, item) for item in data.get("items") or []]
+            next_page = data.get("nextPagePath")
+            if not next_page or (synced and any(known)):
+                _set_runtime_flag(conn, "cash_flows_synced", "1")
+                break
+            # Only the query is used, so a response can't redirect the token.
+            params = dict(parse_qsl(urlsplit(next_page).query or next_page.lstrip("?")))
+        conn.commit()
+        added = conn.execute("SELECT COUNT(*) FROM cash_flows").fetchone()[0] - before
+        return {"ok": True, "added": added}
     except Exception as exc:
-        log.error(f"T212 cash fetch failed: {exc}")
-        return {"free": 0.0}
+        conn.rollback()
+        log.warning(f"T212 transactions unavailable: {exc}")
+        return {"ok": False, "error": str(exc)}
+    finally:
+        conn.close()
+
+
+def sync_benchmark_prices(symbol: str) -> None:
+    """Refresh benchmark closes back to the first snapshot. Never raises."""
+    conn  = get_db()
+    try:
+        first = conn.execute("SELECT MIN(as_of) FROM snapshots").fetchone()[0]
+        start = (perf.parse_ts(first) if first else datetime.now(timezone.utc)) - timedelta(days=14)
+        hist  = yf.Ticker(symbol).history(start=start.date().isoformat(), interval="1d", auto_adjust=True)
+        closes = [(d.date().isoformat(), float(p)) for d, p in hist["Close"].dropna().items()]
+        if not closes:
+            raise ValueError("no prices returned")
+        # Replace the lot: adjusted history can change after a distribution.
+        conn.execute("DELETE FROM benchmark_prices WHERE symbol=? AND date>=?", (symbol, closes[0][0]))
+        conn.executemany("INSERT OR REPLACE INTO benchmark_prices VALUES (?,?,?)",
+                         [(symbol, d, p) for d, p in closes])
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        log.warning(f"Benchmark {symbol} prices not refreshed, using stored ones: {exc}")
+    finally:
+        conn.close()
+
+
+def _performance_inputs(conn: sqlite3.Connection) -> tuple[list, list, list]:
+    """Return (snapshots, recorded flows, unconfirmed value changes)."""
+    snapshots = [
+        {"as_of": r["as_of"], "value": r["portfolio_value"], "cash": r["cash"],
+         "positions": json.loads(r["positions_json"] or "[]")}
+        for r in conn.execute("SELECT as_of, portfolio_value, cash, positions_json FROM snapshots")
+    ]
+    flows     = [(r["as_of"], r["amount"]) for r in conn.execute("SELECT as_of, amount FROM cash_flows")]
+    dismissed = {r["as_of"] for r in conn.execute("SELECT as_of FROM cash_flow_dismissed")}
+    pending   = [c for c in perf.find_unexplained_changes(snapshots, flows) if c["as_of"] not in dismissed]
+    return snapshots, flows, pending
+
+
+def rebuild_performance() -> list:
+    """Recalculate every snapshot's returns from the ledger and save them."""
+    symbol = load_config()["benchmark_symbol"]
+    conn   = get_db()
+    snapshots, flows, pending = _performance_inputs(conn)
+    prices = [(r["date"], r["close"]) for r in conn.execute(
+        "SELECT date, close FROM benchmark_prices WHERE symbol=?", (symbol,))]
+    rows = perf.compute_performance([(s["as_of"], s["value"]) for s in snapshots], flows, prices)
+    conn.executemany(
+        "UPDATE snapshots SET portfolio_return_pct=?, money_weighted_return_pct=?, "
+        "benchmark_return_pct=?, benchmark_twin_value=?, net_deposits=? WHERE as_of=?",
+        [(r["strategy_return_pct"], r["money_weighted_return_pct"], r["benchmark_return_pct"],
+          r["benchmark_twin_value"], r["net_deposits"], r["as_of"]) for r in rows],
+    )
+    _set_runtime_flag(conn, "pending_cash_changes", json.dumps(pending))
+    conn.commit()
+    conn.close()
+    return rows
+
+
+def _risk_performance(current: dict | None = None) -> tuple[float, float]:
+    """Return (drawdown %, 21-day return %) with deposits removed.
+
+    Unconfirmed changes are treated as deposits here, so a top-up awaiting
+    confirmation can't hide a fall or look like a rally.
+    """
+    conn = get_db()
+    snapshots, flows, _ = _performance_inputs(conn)
+    dismissed = {r["as_of"] for r in conn.execute("SELECT as_of FROM cash_flow_dismissed")}
+    conn.close()
+    if current:
+        snapshots.append(current)
+    pending = [(c["as_of"], c["amount"]) for c in perf.find_unexplained_changes(snapshots, flows)
+               if c["as_of"] not in dismissed]
+    rows = perf.compute_performance([(s["as_of"], s["value"]) for s in snapshots], flows + pending, [])
+    if not rows:
+        return 0.0, 0.0
+    return rows[-1]["drawdown_pct"], perf.return_over_days(rows, 21)
 
 
 def fetch_instrument_catalog(cfg: dict, force: bool = False) -> dict:
@@ -1408,8 +1605,11 @@ def place_market_order(
                 headers=_t212_headers(cfg), json=payload, timeout=20,
             )
         except Exception as exc:
-            last_error = {"error": str(exc), "ticker": attempt_ticker, "quantity": qty}
-            continue
+            # The order may have reached T212. Orders are not idempotent, so
+            # never retry here: that could place it twice.
+            last_error = {"error": str(exc), "unknown": True,
+                          "ticker": attempt_ticker, "quantity": qty}
+            break
 
         if r.ok:
             if attempt_ticker != t212_ticker:
@@ -1618,20 +1818,24 @@ def _sanity_check_snapshot(new_value: float, cfg: dict) -> tuple[bool, str]:
         return True, ""
     conn = get_db()
     row  = conn.execute(
-        "SELECT portfolio_value FROM snapshots ORDER BY as_of DESC LIMIT 1"
+        "SELECT as_of, portfolio_value FROM snapshots ORDER BY as_of DESC LIMIT 1"
     ).fetchone()
+    flows = conn.execute("SELECT as_of, amount FROM cash_flows").fetchall()
     conn.close()
     if not row:
         return True, ""   # First snapshot ever — always allow
     last_value = float(row["portfolio_value"])
     if last_value <= 0:
         return True, ""
-    change_pct = abs(new_value - last_value) / last_value * 100
+    since    = perf.parse_ts(row["as_of"])
+    deposits = sum(f["amount"] for f in flows if perf.parse_ts(f["as_of"]) > since)
+    change_pct = abs(new_value - deposits - last_value) / last_value * 100
     if change_pct > threshold:
         reason = (
             f"Snapshot rejected: portfolio value £{new_value:.2f} differs from "
             f"last snapshot £{last_value:.2f} by {change_pct:.1f}% "
-            f"(threshold {threshold}%). Likely a data error — not saved."
+            f"(threshold {threshold}%). Likely a data error — not saved. If you made a "
+            f"large deposit or withdrawal, record it with POST /api/cash-flows and collect again."
         )
         log.warning(reason)
         return False, reason
@@ -1644,7 +1848,9 @@ def compute_snapshot() -> dict:
 
     # ── Fetch live T212 data ────────────────────────────────────────────────────
     raw_positions = fetch_t212_portfolio(cfg)   # raises 503 on failure
-    cash_data     = fetch_t212_cash(cfg)
+    cash_data     = fetch_t212_cash(cfg)        # raises 503 on failure
+    sync_cash_flows(cfg)
+    sync_benchmark_prices(cfg["benchmark_symbol"])
 
     # ── Instrument catalog (cached) ────────────────────────────────────────────
     catalog = fetch_instrument_catalog(cfg)
@@ -1710,6 +1916,7 @@ def compute_snapshot() -> dict:
             "currency_code":     currency_cc,
             "display_name":      display_nm,
             "quantity":          quantity,
+            "pie_quantity":      pos.get("pieQuantity"),
             "avg_price_raw":     avg_price_raw,   # in instrument currency (may be pence)
             "cur_price_raw":     cur_price_raw,   # in instrument currency (may be pence)
             "group":             group_label,
@@ -1731,23 +1938,16 @@ def compute_snapshot() -> dict:
     risk_score    = float(cfg.get("risk_score", 65))
     effective_risk = risk_score
     risk_reason    = "weight_mode != dynamic"
-    drawdown_pct   = 0.0
     interp_allocs  = None
 
     if cfg.get("weight_mode") == "dynamic":
         conn = get_db()
         prev = conn.execute(
-            "SELECT portfolio_value, benchmarks_json FROM snapshots ORDER BY as_of DESC LIMIT 1"
-        ).fetchone()
-        peak_row = conn.execute("SELECT MAX(portfolio_value) AS peak FROM snapshots").fetchone()
-        # 21-day-ago value for rally signal (bidirectional auto-adjust)
-        rally_row = conn.execute(
-            "SELECT portfolio_value FROM snapshots WHERE as_of <= datetime('now', '-21 days') "
-            "ORDER BY as_of DESC LIMIT 1"
+            "SELECT benchmarks_json FROM snapshots ORDER BY as_of DESC LIMIT 1"
         ).fetchone()
         conn.close()
 
-        # Best-effort VIX, peak, drawdown (lagged one snapshot), and 21d rally
+        # Best-effort VIX, drawdown and 21-day return (lagged one snapshot)
         prev_vix = 0.0
         if prev and prev["benchmarks_json"]:
             try:
@@ -1755,13 +1955,7 @@ def compute_snapshot() -> dict:
                 prev_vix = float(bm.get("vix", {}).get("latest") or 0.0)
             except Exception:
                 pass
-        peak = float(peak_row["peak"]) if peak_row and peak_row["peak"] else 0.0
-        prev_value   = float(prev["portfolio_value"]) if prev and prev["portfolio_value"] else 0.0
-        drawdown_lag = (prev_value - peak) / peak * 100 if peak > 0 and prev_value > 0 else 0.0
-        rally_21d    = (
-            (prev_value - float(rally_row["portfolio_value"])) / float(rally_row["portfolio_value"]) * 100
-            if rally_row and rally_row["portfolio_value"] and prev_value > 0 else 0.0
-        )
+        drawdown_lag, rally_21d = _risk_performance()
 
         effective_risk, risk_reason = _compute_effective_risk(
             risk_score, prev_vix, drawdown_lag, rally_21d, cfg
@@ -1842,6 +2036,7 @@ def compute_snapshot() -> dict:
             "raw_t212_ticker":    h.get("raw_t212_ticker", h["t212_ticker"]),
             "display_name":       h["display_name"],
             "quantity":           round(qty, 6),
+            "pie_quantity":       h.get("pie_quantity"),
             "avg_price":          round(avg_price, 4),
             "current_price":      round(current_price, 4),
             "market_value":       round(market_value, 2),
@@ -1854,7 +2049,7 @@ def compute_snapshot() -> dict:
             "tradeable":          h.get("tradeable", True),
         })
 
-    cash = float(cash_data.get("free", 0.0))
+    cash = cash_data["total"]
     total_value += cash
 
     # Drift
@@ -1898,27 +2093,12 @@ def compute_snapshot() -> dict:
     max_drift_rel = max((abs(p["drift_rel"]) for p in positions), default=0.0)
     total_cost    = sum(p["cost_basis"] for p in positions)
 
-    # Portfolio return — anchored to the earliest portfolio value in the DB so
-    # that rebalances / pie updates (which reset T212's cost basis) don't
-    # deflate the displayed return.  Falls back to cost basis only on the very
-    # first snapshot when no history exists yet.
-    _conn = get_db()
-    _earliest = _conn.execute(
-        "SELECT as_of, portfolio_value FROM snapshots ORDER BY as_of ASC LIMIT 1"
-    ).fetchone()
-    _conn.close()
-
-    if _earliest and _earliest["portfolio_value"]:
-        earliest_value = float(_earliest["portfolio_value"])
-        earliest_date  = _earliest["as_of"][:10]   # YYYY-MM-DD
-        portfolio_return_pct = (total_value - earliest_value) / earliest_value * 100
-    else:
-        # No prior snapshots — use T212 cost basis as a one-time fallback
-        portfolio_return_pct = (total_value - total_cost) / total_cost * 100 if total_cost else 0.0
-        earliest_date = cfg.get("purchase_date", "2026-04-07")
-
-    log.info(f"Portfolio return: {portfolio_return_pct:.2f}%  "
-             f"(baseline date={earliest_date}  value=£{_earliest['portfolio_value'] if _earliest else 'n/a'})")
+    # Context indices are measured from the first snapshot. The portfolio's own
+    # return is calculated from the deposit ledger once this snapshot is saved.
+    conn = get_db()
+    first = conn.execute("SELECT MIN(as_of) FROM snapshots").fetchone()[0]
+    conn.close()
+    earliest_date = first[:10] if first else datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     # Group summary
     group_summary: dict[str, dict] = {}
@@ -2034,12 +2214,10 @@ def compute_snapshot() -> dict:
             p["volatility_3m"] = None
             p["volatility_6m"] = None
 
-    # Live drawdown vs all-time peak (used by cooldown auto-override below)
-    conn_dd = get_db()
-    pk_dd = conn_dd.execute("SELECT MAX(portfolio_value) AS peak FROM snapshots").fetchone()
-    conn_dd.close()
-    pk_dd_val = float(pk_dd["peak"]) if pk_dd and pk_dd["peak"] else total_value
-    cfg["drawdown_pct"] = round((total_value - pk_dd_val) / pk_dd_val * 100 if pk_dd_val > 0 else 0.0, 2)
+    as_of = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    drawdown_now, _ = _risk_performance(
+        {"as_of": as_of, "value": total_value, "cash": cash, "positions": positions})
+    cfg["drawdown_pct"] = drawdown_now
 
     rebalance_needed, rebalance_reason, suggested_actions = _compute_rebalance(
         cfg, positions, mom_scores, momentum, vix, total_value, max_drift_rel, hist
@@ -2063,13 +2241,6 @@ def compute_snapshot() -> dict:
         }
 
     # ── Persist ────────────────────────────────────────────────────────────────
-    as_of = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    conn  = get_db()
-    # Drawdown vs all-time peak (this snapshot included)
-    pk = conn.execute("SELECT MAX(portfolio_value) AS peak FROM snapshots").fetchone()
-    pk_val = float(pk["peak"]) if pk and pk["peak"] else total_value
-    drawdown_now = round((total_value - pk_val) / pk_val * 100 if pk_val > 0 else 0.0, 2)
-
     # Pie detection — used by approval/execution to choose the correct path
     # for direct orders versus pie instrumentShare updates.
     # Best-effort: if T212 is unreachable, leaves pie_detected=False and the
@@ -2077,6 +2248,10 @@ def compute_snapshot() -> dict:
     active_pie    = _detect_active_pie(cfg)
     pie_detected  = active_pie is not None
     pie_id        = int(active_pie["id"]) if active_pie else None
+    execution_mode = _execution_mode(positions, suggested_actions, pie_detected, cfg)
+    pie_shares     = None
+    if execution_mode == "pie" and suggested_actions:
+        pie_shares = perf.plan_pie_shares(positions, suggested_actions)
 
     metadata = {
         "weight_mode":           cfg.get("weight_mode", "stored"),
@@ -2092,8 +2267,25 @@ def compute_snapshot() -> dict:
         ),
         "pie_detected":          pie_detected,
         "pie_id":                pie_id,
-        "execution_mode":        "pie" if pie_detected else "direct",
+        "execution_mode":        execution_mode,
+        "pie_shares":            pie_shares,
+        "holdings_in_pie":       sum(1 for p in positions if float(p.get("pie_quantity") or 0) > 0),
+        "cash_available":        round(cash_data["free"], 2),
+        "cash_basis":            "total",
+        "benchmark_symbol":      cfg["benchmark_symbol"],
     }
+
+    conn = get_db()
+    # Earlier versions left out cash inside pies. Record it once as an
+    # adjustment so that including it doesn't look like a gain.
+    prev = conn.execute(
+        "SELECT metadata_json, positions_json FROM snapshots ORDER BY as_of DESC LIMIT 1").fetchone()
+    extra_cash = round(cash_data["total"] - cash_data["free"], 2)
+    if (prev and extra_cash > 0 and json.loads(prev["positions_json"] or "[]")
+            and json.loads(prev["metadata_json"] or "{}").get("cash_basis") != "total"):
+        conn.execute(
+            "INSERT INTO cash_flows (as_of, amount, source, note) VALUES (?,?,'adjustment',?)",
+            (as_of, extra_cash, "cash in pies, not counted before v3.1"))
 
     conn.execute("""
         INSERT OR REPLACE INTO snapshots
@@ -2107,7 +2299,7 @@ def compute_snapshot() -> dict:
         round(total_value, 2),
         round(total_cost, 2),
         round(cash, 2),
-        round(portfolio_return_pct, 2),
+        None,   # filled in by rebuild_performance()
         json.dumps(positions),
         json.dumps(benchmarks),
         json.dumps([{"symbol": p["symbol"], "drift_abs": p["drift_abs"], "drift_rel": p["drift_rel"]} for p in positions]),
@@ -2120,13 +2312,18 @@ def compute_snapshot() -> dict:
     conn.commit()
     conn.close()
 
+    rows   = rebuild_performance()
+    result = next((r for r in rows if r["as_of"] == as_of), {})
+    portfolio_return_pct = result.get("strategy_return_pct", 0.0)
+
     log.info(f"Snapshot saved: £{total_value:.2f}  return={portfolio_return_pct:.2f}%  "
+             f"benchmark={result.get('benchmark_return_pct')}%  "
              f"max_drift={max_drift_rel:.1f}%  rebalance={rebalance_needed}  vix={vix}  "
              f"unassigned={unassigned_count}")
 
     return {
         "as_of":                as_of,
-    "collector_version":    "3.0.3",
+    "collector_version":    "3.1.0",
         "weight_mode":          cfg.get("weight_mode", "stored"),
         "portfolio_phase":      cfg.get("portfolio_phase", "Momentum-Chill"),
         "risk_score":           int(risk_score),
@@ -2139,7 +2336,13 @@ def compute_snapshot() -> dict:
         "portfolio_value":      round(total_value, 2),
         "invested_value":       round(total_cost, 2),
         "cash":                 round(cash, 2),
-        "portfolio_return_pct": round(portfolio_return_pct, 2),
+        "portfolio_return_pct": portfolio_return_pct,
+        "money_weighted_return_pct": result.get("money_weighted_return_pct"),
+        "benchmark_return_pct": result.get("benchmark_return_pct"),
+        "benchmark_twin_value": result.get("benchmark_twin_value"),
+        "net_deposits":         result.get("net_deposits"),
+        "execution_mode":       execution_mode,
+        "pie_shares":           pie_shares,
         "positions":            positions,
         "benchmarks":           benchmarks,
         "momentum":             momentum,
@@ -2211,13 +2414,18 @@ def _compute_rebalance(cfg, positions, mom_scores, momentum, vix, total_value, m
     cfg["_cooldown_override_used"]   = override_used
     cfg["_cooldown_override_reason"] = override_reason
 
-    if vix > vix_extreme:
-        return False, f"VIX={vix:.1f} — extreme volatility, rebalancing frozen", []
+    # Extreme volatility blocks adding risk, but never blocks reducing it.
+    reduce_only    = vix > vix_extreme
+    defensive_syms = {sym for sym, g in cfg["symbol_groups"].items() if g == "defensive"}
+
+    def _allowed(sym, delta_val):
+        """In reduce-only mode: buy defensive holdings or sell the others."""
+        return not reduce_only or (sym in defensive_syms) == (delta_val > 0)
 
     def _int_gap(p):
         return abs(round(p["actual_wt"]) - int(p["target_wt"]))
 
-    if vix > vix_high:
+    if vix > vix_high and not reduce_only:
         min_gap = 2
         drifted = [p for p in positions if _int_gap(p) >= min_gap and p.get("tradeable", True)]
         if not drifted:
@@ -2235,7 +2443,6 @@ def _compute_rebalance(cfg, positions, mom_scores, momentum, vix, total_value, m
     if hist is not None and not hist.empty and max_cvar > 0:
         cvar = _portfolio_cvar(adj_weights, hist)
         if cvar > max_cvar:
-            defensive_syms = {sym for sym, g in cfg["symbol_groups"].items() if g == "defensive"}
             scale  = max_cvar / cvar
             scaled = {sym: (w if sym in defensive_syms else w * scale)
                       for sym, w in adj_weights.items()}
@@ -2276,13 +2483,13 @@ def _compute_rebalance(cfg, positions, mom_scores, momentum, vix, total_value, m
     actions   = []
     cost_rate = cfg.get("cost_rate_pct", 0.1) / 100.0
     for p in positions:
-        if _int_gap(p) < min_gap:
+        if _int_gap(p) < min_gap or not p.get("tradeable", True):
             continue
         sym       = p["symbol"]
         if sym not in adj_weights:
             continue
         delta_val = total_value * adj_weights[sym] / 100 - p["market_value"]
-        if abs(delta_val) < 10.0:
+        if abs(delta_val) < 10.0 or not _allowed(sym, delta_val):
             continue
         trade_cost       = abs(delta_val) * cost_rate
         expected_benefit = abs(delta_val) * abs(p["drift_rel"]) / 100.0
@@ -2294,13 +2501,19 @@ def _compute_rebalance(cfg, positions, mom_scores, momentum, vix, total_value, m
 
     net = sum(a["delta_value"] for a in actions)
     if abs(net) >= 10.0:
-        untouched = [p for p in positions if p["symbol"] not in traded_syms]
+        untouched = [p for p in positions if p["symbol"] not in traded_syms
+                     and p.get("tradeable", True) and _allowed(p["symbol"], -net)]
         if net < 0:
             best = max(untouched, key=lambda p: p["target_wt"] - p["actual_wt"], default=None)
         else:
             best = max(untouched, key=lambda p: p["actual_wt"] - p["target_wt"], default=None)
         if best:
             actions.append(_make_action(best, -net, balancing=True))
+
+    if not actions:
+        if reduce_only:
+            return False, f"VIX={vix:.1f} — extreme volatility: buying risk is paused, nothing to reduce", []
+        return False, "Drift is too small to be worth trading", []
 
     actions.sort(key=lambda x: (x["action"] != "SELL", -abs(x["delta_value"])))
     drifted_summary = ", ".join(
@@ -2309,7 +2522,8 @@ def _compute_rebalance(cfg, positions, mom_scores, momentum, vix, total_value, m
     )
     reason = (
         f"{len(drifted)} holding(s) crossed integer target: {drifted_summary}"
-        + (f"; VIX elevated ({vix:.1f}) — ≥2pt gap required" if vix > vix_high else "")
+        + (f"; VIX extreme ({vix:.1f}) — only risk-reducing trades" if reduce_only
+           else f"; VIX elevated ({vix:.1f}) — ≥2pt gap required" if vix > vix_high else "")
     )
     return True, reason, actions
 
@@ -2499,7 +2713,7 @@ def health():
     return {
         "status":           "ok",
         "utc":              datetime.now(timezone.utc).isoformat(),
-    "version":          "3.0.3",
+    "version":          "3.1.0",
         "t212_base":        opts.get("t212_base", "https://demo.trading212.com"),
         "demo_mode":        "demo" in opts.get("t212_base", "demo"),
         "phase":            opts.get("portfolio_phase", "Momentum-Max"),
@@ -2513,10 +2727,12 @@ def health():
 def latest_snapshot():
     conn = get_db()
     row  = conn.execute("SELECT * FROM snapshots ORDER BY as_of DESC LIMIT 1").fetchone()
+    pending = json.loads(_get_runtime_flag(conn, "pending_cash_changes") or "[]")
     conn.close()
     if not row:
         raise HTTPException(404, "No snapshots yet. POST /api/collect to run the first one.")
-    return _row_to_dict(row)
+    return {**_row_to_dict(row), "pending_cash_changes": pending,
+            "pending_cash_total": round(sum(c["amount"] for c in pending), 2)}
 
 
 @app.get("/api/snapshots")
@@ -2591,6 +2807,7 @@ def delete_snapshots(
     deleted = result.rowcount
     conn.commit()
     conn.close()
+    rebuild_performance()
     log.info(
         f"Deleted {deleted} snapshot(s) — filters: "
         f"date={date} before={before} after={after} min_value={min_value} max_value={max_value}"
@@ -2650,50 +2867,113 @@ def anchor_snapshot(body: dict = Body(default={})):
         action = "inserted"
     conn.commit()
     conn.close()
+    rebuild_performance()
     log.info(f"Anchor snapshot {action}: as_of={as_of}  value=£{value:.2f}  cash=£{cash:.2f}")
     return {"action": action, "as_of": as_of, "portfolio_value": value, "cash": cash}
 
 
 @app.post("/api/snapshots/backfill-returns")
 def backfill_returns():
-    """Recompute portfolio_return_pct for every snapshot relative to the earliest one.
-
-    Use this after setting an anchor snapshot (POST /api/snapshots/anchor) to
-    retrofit all historical return values in the DB so charts reflect the
-    correct baseline rather than T212 cost-basis figures.
-    """
-    conn = get_db()
-    earliest = conn.execute(
-        "SELECT as_of, portfolio_value FROM snapshots ORDER BY as_of ASC LIMIT 1"
-    ).fetchone()
-    if not earliest or not earliest["portfolio_value"]:
-        conn.close()
+    """Recalculate every snapshot's returns from the deposit ledger."""
+    rows = rebuild_performance()
+    if not rows:
         raise HTTPException(400, "No snapshots in DB — nothing to backfill")
+    return {"updated": len(rows), "base_date": rows[0]["as_of"], "base_value": rows[0]["value"],
+            "latest": rows[-1]}
 
-    base_value = float(earliest["portfolio_value"])
-    base_date  = earliest["as_of"]
 
-    rows = conn.execute("SELECT as_of, portfolio_value FROM snapshots ORDER BY as_of").fetchall()
-    updated = 0
-    for row in rows:
-        pv = row["portfolio_value"]
-        if pv is None:
-            continue
-        new_pct = (float(pv) - base_value) / base_value * 100
-        conn.execute(
-            "UPDATE snapshots SET portfolio_return_pct=? WHERE as_of=?",
-            (round(new_pct, 2), row["as_of"]),
-        )
-        updated += 1
+@app.get("/api/performance")
+def performance():
+    """Deposit-aware returns against the benchmark, with full history."""
+    rows = rebuild_performance()
+    conn = get_db()
+    flows = [dict(r) for r in conn.execute("SELECT * FROM cash_flows ORDER BY as_of")]
+    pending = json.loads(_get_runtime_flag(conn, "pending_cash_changes") or "[]")
+    conn.close()
+    return {"benchmark_symbol": load_config()["benchmark_symbol"], "latest": rows[-1] if rows else None,
+            "cash_flows": flows, "pending": pending, "history": rows}
 
+
+@app.get("/api/cash-flows")
+def list_cash_flows():
+    """Recorded deposits/withdrawals, plus unexplained changes to confirm."""
+    result = performance()
+    return {"cash_flows": result["cash_flows"], "pending": result["pending"]}
+
+
+@app.post("/api/cash-flows")
+def add_cash_flow(body: dict = Body(default={})):
+    """Record a deposit (positive) or withdrawal (negative).
+
+    Body: {"date": "YYYY-MM-DD", "amount": 200, "note": "optional"}
+    """
+    try:
+        ts     = perf.parse_ts(body["date"])
+        amount = float(body["amount"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "'date' (YYYY-MM-DD) and 'amount' (number) are required")
+    if not math.isfinite(amount) or amount == 0:
+        raise HTTPException(400, "'amount' must be a non-zero number")
+    if ts > datetime.now(timezone.utc) + timedelta(days=1):
+        raise HTTPException(400, "'date' is in the future")
+    conn = get_db()
+    cur = conn.execute("INSERT INTO cash_flows (as_of, amount, source, note) VALUES (?,?,'user',?)",
+                       (ts.strftime("%Y-%m-%dT%H:%M:%SZ"), amount, str(body.get("note") or "")))
     conn.commit()
     conn.close()
-    log.info(f"backfill-returns: {updated} rows updated  base={base_date}  value=£{base_value:.2f}")
-    return {
-        "updated":    updated,
-        "base_date":  base_date,
-        "base_value": base_value,
-    }
+    rows = rebuild_performance()
+    return {"id": cur.lastrowid, "latest": rows[-1] if rows else None}
+
+
+@app.delete("/api/cash-flows/{flow_id}")
+def delete_cash_flow(flow_id: int):
+    """Delete a manually recorded or confirmed entry. T212's own records stay."""
+    conn = get_db()
+    n = conn.execute("DELETE FROM cash_flows WHERE id=? AND source IN ('user','confirmed')", (flow_id,)).rowcount
+    conn.commit()
+    conn.close()
+    if not n:
+        raise HTTPException(404, "No manually recorded entry with that id")
+    rebuild_performance()
+    return {"deleted": flow_id}
+
+
+@app.post("/api/cash-flows/{decision}")
+def decide_cash_changes(decision: str, body: dict = Body(default={})):
+    """Answer "was this a deposit?" for unexplained changes.
+
+    decision: "confirm" records them as deposits/withdrawals, "dismiss" counts
+    them as performance. `expected_total` must match what was shown, so changes
+    that appeared since can't be answered by accident. Optional `as_of` limits
+    the answer to one change.
+    """
+    if decision not in ("confirm", "dismiss"):
+        raise HTTPException(404, "Use /api/cash-flows/confirm or /api/cash-flows/dismiss")
+    conn = get_db()
+    try:
+        _, _, pending = _performance_inputs(conn)
+        if body.get("as_of"):
+            pending = [c for c in pending if c["as_of"] == body["as_of"]]
+        if not pending:
+            raise HTTPException(404, "Nothing is waiting for an answer")
+        total = round(sum(c["amount"] for c in pending), 2)
+        try:
+            matches = abs(float(body["expected_total"]) - total) < 0.01
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(400, "'expected_total' is required")
+        if not matches:
+            raise HTTPException(409, f"The total is now £{total:.2f}. Refresh and check again.")
+        for c in pending:
+            if decision == "confirm":
+                conn.execute("INSERT INTO cash_flows (as_of, amount, source, note) VALUES (?,?,'confirmed','')",
+                             (c["as_of"], c["amount"]))
+            else:
+                conn.execute("INSERT OR IGNORE INTO cash_flow_dismissed VALUES (?)", (c["as_of"],))
+        conn.commit()
+    finally:
+        conn.close()
+    rows = rebuild_performance()
+    return {"decision": decision, "changes": pending, "latest": rows[-1] if rows else None}
 
 
 @app.post("/api/collect")
@@ -2702,81 +2982,110 @@ def trigger_collect():
     return compute_snapshot()
 
 
+def _claim_plan(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    """Check that a plan may be executed and claim it, or raise 409.
+
+    A plan can be executed once, only while it is the newest one, and only
+    while it is fresh. Returns the snapshot metadata.
+    """
+    as_of  = row["as_of"]
+    newest = conn.execute("SELECT MAX(as_of) FROM snapshots").fetchone()[0]
+    if as_of != newest:
+        raise HTTPException(409, f"This plan ({as_of}) has been replaced by a newer one ({newest}). Review that one.")
+    if not row["rebalance_needed"] or not json.loads(row["suggested_actions"] or "[]"):
+        raise HTTPException(409, "This snapshot has no trades to execute.")
+    age_hours = (datetime.now(timezone.utc) - perf.parse_ts(as_of)).total_seconds() / 3600
+    if age_hours > PLAN_MAX_AGE_HOURS:
+        raise HTTPException(409, f"This plan is {age_hours:.0f} hours old. Collect a new snapshot first.")
+    meta = json.loads(row["metadata_json"] or "{}")
+    if meta.get("cash_basis") != "total":
+        raise HTTPException(409, "This plan was made by an older version. Collect a new snapshot first.")
+    if meta.get("execution_mode") == "blocked":
+        raise HTTPException(409, "Some shares are inside a T212 pie and some are outside, so this plan can't be "
+                                 "carried out in one go. Finish moving holdings out of the pie, then collect again.")
+    # Atomic, so two simultaneous approvals can't both trade.
+    claimed = conn.execute(
+        "UPDATE snapshots SET execution_started_at=? WHERE as_of=? AND execution_started_at IS NULL",
+        (datetime.now(timezone.utc).isoformat(), as_of),
+    ).rowcount
+    conn.commit()
+    if not claimed:
+        raise HTTPException(409, "This plan has already been sent to Trading 212.")
+    return meta
+
+
+def _finish_plan(conn: sqlite3.Connection, as_of: str, executed: bool) -> None:
+    """Start the cooldown if anything traded; otherwise allow another attempt."""
+    if executed:
+        conn.execute("UPDATE snapshots SET executed=1, executed_at=? WHERE as_of=?",
+                     (datetime.now(timezone.utc).isoformat(), as_of))
+    else:
+        conn.execute("UPDATE snapshots SET execution_started_at=NULL WHERE as_of=?", (as_of,))
+    conn.commit()
+
+
 @app.post("/api/approve/{as_of}")
 def approve_rebalance(as_of: str, execute: bool = False):
-    """Approve the rebalance plan. Pass ?execute=true to submit orders to T212.
+    """Approve the rebalance plan. Pass ?execute=true to submit it to T212.
 
-    `as_of` accepts the special value "latest" to always target the most recent
-    snapshot in the DB.  Use that from automations / dashboard buttons so a
-    cached HA REST sensor `as_of` attribute can't cause the wrong (older)
-    snapshot to be acted upon.
+    Executing needs the exact `as_of` of the plan that was reviewed, so a
+    newer, unseen plan can never be traded by mistake. "latest" is accepted
+    only without execution.
     """
     conn = get_db()
+    try:
+        return _approve_rebalance(conn, as_of, execute)
+    finally:
+        conn.close()
+
+
+def _approve_rebalance(conn: sqlite3.Connection, as_of: str, execute: bool) -> dict:
     if as_of == "latest":
-        row = conn.execute(
-            "SELECT * FROM snapshots ORDER BY as_of DESC LIMIT 1"
-        ).fetchone()
-        if row:
-            as_of = row["as_of"]
-            log.info(f"approve_rebalance: 'latest' resolved to snapshot {as_of}")
+        if execute:
+            raise HTTPException(400, "To execute, use the as_of of the plan you reviewed instead of 'latest'.")
+        row = conn.execute("SELECT * FROM snapshots ORDER BY as_of DESC LIMIT 1").fetchone()
     else:
         row = conn.execute("SELECT * FROM snapshots WHERE as_of=?", (as_of,)).fetchone()
     if not row:
-        conn.close()
         raise HTTPException(404, f"Snapshot {as_of} not found")
+    as_of = row["as_of"]
 
+    meta        = _claim_plan(conn, row) if execute else {}
     approved_at = datetime.now(timezone.utc).isoformat()
     conn.execute("UPDATE snapshots SET approved=1, approved_at=? WHERE as_of=?", (approved_at, as_of))
     conn.commit()
 
+    executed = False
     execution_results = []
     if execute:
-        cfg     = load_config()
+        cfg = load_config()
 
-        # ── Pie detection short-circuit ──────────────────────────────────────
-        # If the entire portfolio is inside a T212 auto-invest pie, direct
-        # market orders will be rejected for instruments inside an auto-invest
-        # pie. If a pie is detected and the user hasn't forced direct orders,
-        # update the pie's instrumentShares automatically instead of refusing.
-        if not cfg.get("force_direct_orders_when_pie", False):
-            active_pie = _detect_active_pie(cfg)
-            if active_pie:
-                positions = json.loads(row["positions_json"] or "[]")
-                try:
-                    shares = _pie_target_shares_from_positions(positions)
-                    result = _push_target_shares_to_pie(cfg, int(active_pie["id"]), shares)
-                    executed = "error" not in result and not result.get("response", {}).get("error")
-                except Exception as exc:
-                    conn.close()
-                    msg = (
-                        f"Pie detected (id={active_pie['id']}, value=£{active_pie.get('result', {}).get('priceAvgValue', 0):.2f}). "
-                        f"Pie update failed: {exc}"
-                    )
-                    log.warning(f"approve(execute=true) failed: {msg}")
-                    return {
-                        "approved":         True,
-                        "approved_at":      approved_at,
-                        "executed":         False,
-                        "execution_mode":   "pie",
-                        "pie_id":           active_pie["id"],
-                        "execution_results": [],
-                        "note":             msg,
-                    }
-                conn.close()
-                note = (
-                    "Pie update executed automatically because an auto-invest pie was detected. "
-                    "Set force_direct_orders_when_pie: true to override and attempt direct orders."
-                )
-                log.info(f"approve(execute=true): pie update auto-executed for pie id={active_pie['id']}")
-                return {
-                    "approved":         True,
-                    "approved_at":      approved_at,
-                    "executed":         executed,
-                    "execution_mode":   "pie",
-                    "pie_id":           active_pie["id"],
-                    "execution_results": [{"action": "push_to_pie", "result": result}],
-                    "note":             note,
-                }
+        if meta.get("execution_mode") == "pie":
+            # Send exactly the shares calculated from the approved trades.
+            pie_id = int(meta["pie_id"])
+            try:
+                result = _push_target_shares_to_pie(cfg, pie_id, meta["pie_shares"])
+            except Exception as exc:
+                # The update may have arrived, so treat it as done.
+                result = {"error": str(exc), "unknown": True}
+            executed = "error" not in result or bool(result.get("unknown"))
+            _finish_plan(conn, as_of, executed)
+            if result.get("unknown"):
+                note = "Trading 212 didn't confirm the pie update. Check the pie in T212 before trying again."
+            elif executed:
+                note = "Pie targets updated to match the approved plan."
+            else:
+                note = f"Pie update rejected: {result.get('detail') or result['error']}"
+            log.info(f"approve(execute=true): pie {pie_id} — {note}")
+            return {
+                "approved":          True,
+                "approved_at":       approved_at,
+                "executed":          executed,
+                "execution_mode":    "pie",
+                "pie_id":            pie_id,
+                "execution_results": [{"action": "push_to_pie", "result": result}],
+                "note":              note,
+            }
 
         actions = json.loads(row["suggested_actions"] or "[]")
 
@@ -2793,9 +3102,11 @@ def approve_rebalance(as_of: str, execute: bool = False):
         fail_count = 0
         skipped_count = 0
         cash_freed = 0.0
+        unknown = False   # an order got no answer, so its outcome isn't known
 
         def _record(action, result):
-            nonlocal ok_count, fail_count, skipped_count
+            nonlocal ok_count, fail_count, skipped_count, unknown
+            unknown = unknown or bool(result.get("unknown"))
             execution_results.append({"action": action, "result": result})
             if "skipped" in result:
                 skipped_count += 1
@@ -2814,7 +3125,7 @@ def approve_rebalance(as_of: str, execute: bool = False):
                     precision=int(action.get("quantity_precision", 2)),
                 )
             except Exception as exc:
-                result = {"error": "exception", "detail": str(exc)}
+                result = {"error": "exception", "detail": str(exc), "unknown": True}
             # Track cash freed only on confirmed-successful sells
             if "error" not in result and "skipped" not in result:
                 cash_freed += abs(float(action.get("delta_value", 0)))
@@ -2825,10 +3136,12 @@ def approve_rebalance(as_of: str, execute: bool = False):
                 # if the position is sold/closed elsewhere.
                 _mark_untradeable(action["t212_ticker"], "T212: selling-equity-not-owned")
             _record(action, result)
+            if unknown:
+                break
 
         # Wait briefly so cash actually appears in T212's free balance before
         # we try to spend it on the buy leg.
-        if sells and buys:
+        if sells and buys and not unknown:
             settle_sec = float(cfg.get("rebalance_settle_seconds", 5))
             log.info(f"Sells phase complete: cash_freed=£{cash_freed:.2f}.  "
                      f"Settling for {settle_sec}s before buy phase…")
@@ -2837,13 +3150,16 @@ def approve_rebalance(as_of: str, execute: bool = False):
         # Cash budget for buys = freed sells cash, plus a small slack for any
         # pre-existing cash position (we don't have a precise live cash figure
         # mid-rebalance, so use the snapshot's stored cash).
-        snapshot_cash = float(_row_to_dict(row).get("cash") or 0.0)
+        snapshot_cash = float(meta.get("cash_available") or 0.0)
         running_budget = cash_freed + snapshot_cash
 
         # Balancing trades go last — they soak up whatever cash is left after
         # the targeted buys have settled, so their size is determined at
         # execution time rather than snapshot time.
         for action in sorted(buys, key=lambda a: (bool(a.get("balancing_trade")), -abs(a.get("delta_value", 0)))):
+            if unknown:
+                _record(action, {"skipped": "stopped-after-unconfirmed-order"})
+                continue
             precision = int(action.get("quantity_precision", 2))
             if action.get("balancing_trade"):
                 # Use all remaining cash rather than the stale snapshot estimate.
@@ -2873,7 +3189,7 @@ def approve_rebalance(as_of: str, execute: bool = False):
                     precision=precision,
                 )
             except Exception as exc:
-                result = {"error": "exception", "detail": str(exc)}
+                result = {"error": "exception", "detail": str(exc), "unknown": True}
             if "error" not in result and "skipped" not in result:
                 running_budget -= need
             _record(action, result)
@@ -2882,13 +3198,17 @@ def approve_rebalance(as_of: str, execute: bool = False):
             f"Batch complete: {ok_count} ok, {fail_count} failed, {skipped_count} skipped "
             f"of {len(actions)} total  (cash_freed=£{cash_freed:.2f})"
         )
-        conn.execute("UPDATE snapshots SET executed=1, executed_at=? WHERE as_of=?",
-                     (datetime.now(timezone.utc).isoformat(), as_of))
-        conn.commit()
+        executed = ok_count > 0 or unknown
+        _finish_plan(conn, as_of, executed)
+        note = f"{ok_count} orders accepted, {fail_count} failed, {skipped_count} skipped."
+        if unknown:
+            note += " Trading 212 didn't confirm one of them, so the rest were stopped. Check T212 before trying again."
+    else:
+        note = "Marked as approved. No orders were sent."
 
-    conn.close()
-    return {"approved": True, "approved_at": approved_at,
-            "executed": execute, "execution_results": execution_results}
+    return {"approved": True, "approved_at": approved_at, "executed": executed,
+            "execution_mode": meta.get("execution_mode"), "execution_results": execution_results,
+            "note": note}
 
 
 @app.get("/api/benchmarks")
@@ -3104,6 +3424,24 @@ def _fetch_pie_detail(cfg: dict, pie_id: int) -> dict:
     return r.json()
 
 
+def _normalise_pie_end_date(value) -> str | None:
+    """Convert a pie endDate to UTC ISO 8601 (`...Z`), or None if unusable.
+
+    T212 returns offsets such as `+03:00` that its update endpoint can reject.
+    """
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        log.warning(f"Omitting unparseable pie endDate: {value!r}")
+        return None
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def _push_target_shares_to_pie(cfg: dict, pie_id: int, target_shares: dict[str, float]) -> dict:
     """Update a T212 pie's `instrumentShares` to match `target_shares`.
 
@@ -3111,10 +3449,14 @@ def _push_target_shares_to_pie(cfg: dict, pie_id: int, target_shares: dict[str, 
     values are decimal fractions that MUST sum to 1.0 (T212 rejects otherwise).
 
     Pie metadata (name, icon, goal, dividendCashAction, endDate) is preserved
-    from the current pie state so the user's settings survive untouched.
+    from the current pie state, apart from the name's version suffix. A null
+    goal is sent as 0, and endDate is sent as UTC or omitted if unusable.
     """
     detail   = _fetch_pie_detail(cfg, pie_id)
     settings = detail.get("settings", {})
+    owned    = detail.get("instruments")
+    if owned is not None and not any(float(i.get("ownedQuantity") or 0) > 0 for i in owned):
+        return {"error": "empty-pie", "detail": "This pie no longer holds any shares. Collect a new snapshot."}
 
     # Increment a trailing " vN" in the pie name — workaround for T212 API
     # sometimes ignoring instrumentShares updates when nothing else changes.
@@ -3128,11 +3470,13 @@ def _push_target_shares_to_pie(cfg: dict, pie_id: int, target_shares: dict[str, 
     body = {
         "name":               new_name,
         "icon":               settings.get("icon"),
-        "goal":               settings.get("goal", 0),
+        "goal":               settings.get("goal") or 0,
         "dividendCashAction": settings.get("dividendCashAction", "REINVEST"),
-        "endDate":            settings.get("endDate"),
         "instrumentShares":   target_shares,
     }
+    end_date = _normalise_pie_end_date(settings.get("endDate"))
+    if end_date:
+        body["endDate"] = end_date
     log.info(f"Updating pie {pie_id} name '{current_name}' → '{new_name}' with "
              f"{len(target_shares)} instrument shares (sum={sum(target_shares.values()):.4f})")
     r = requests.post(
@@ -3195,60 +3539,23 @@ def t212_pies():
 
 @app.post("/api/push-to-pie")
 def push_to_pie(body: dict = Body(default={})):
-    """Update the active T212 pie's `instrumentShares` to match the latest
-    snapshot's target weights.
+    """Preview the pie shares for the latest plan, or send a reviewed plan.
 
-    Use this when ALL your positions are inside an auto-invest pie (which
-    blocks direct orders).  T212 will progressively rebalance the pie toward
-    the new shares on its own auto-invest schedule.
-
-    Optional body params:
-      "pie_id":   int    — override pie auto-detection (default: first active pie)
-      "preview":  bool   — return the computed shares without submitting (default false)
-
-    Returns either {"preview": {...}} or T212's pie-update response.
+    Body: {"preview": true}, or {"as_of": "<plan as_of>"} to send it. Sending is
+    the same as approving that plan with execute=true.
     """
-    cfg = load_config()
-
-    # Resolve pie id
-    pie_id = body.get("pie_id")
-    if pie_id is None:
-        pie = _detect_active_pie(cfg)
-        if not pie:
-            raise HTTPException(404, "No active pie detected on this account")
-        pie_id = int(pie["id"])
-
-    # Read latest snapshot's target weights and the t212_ticker mapping
+    if not body.get("preview"):
+        if not body.get("as_of"):
+            raise HTTPException(400, "Preview the plan first, then send its as_of.")
+        return approve_rebalance(str(body["as_of"]), execute=True)
     conn = get_db()
-    row  = conn.execute(
-        "SELECT positions_json FROM snapshots ORDER BY as_of DESC LIMIT 1"
-    ).fetchone()
+    row  = conn.execute("SELECT as_of, metadata_json FROM snapshots ORDER BY as_of DESC LIMIT 1").fetchone()
     conn.close()
-    if not row:
-        raise HTTPException(503, "No snapshot exists yet — call POST /api/collect first")
-    positions = json.loads(row["positions_json"] or "[]")
-    if not positions:
-        raise HTTPException(503, "Latest snapshot has no positions")
-
-    try:
-        shares = _pie_target_shares_from_positions(positions)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-
-    if body.get("preview"):
-        return {
-            "preview":  True,
-            "pie_id":   pie_id,
-            "shares":   shares,
-            "share_sum": round(sum(shares.values()), 4),
-            "instruments": len(shares),
-        }
-
-    try:
-        result = _push_target_shares_to_pie(cfg, pie_id, shares)
-    except Exception as exc:
-        raise HTTPException(502, f"Pie update failed: {exc}")
-    return {"pie_id": pie_id, **result}
+    shares = json.loads(row["metadata_json"] or "{}").get("pie_shares") if row else None
+    if not shares:
+        raise HTTPException(409, "The latest snapshot has no pie update to make.")
+    return {"preview": True, "as_of": row["as_of"], "shares": shares,
+            "share_sum": round(sum(shares.values()), 4), "instruments": len(shares)}
 
 
 @app.get("/api/t212/pie/{pie_id}")
@@ -3616,7 +3923,7 @@ def benchmark_comparison(days: int = 90):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     conn = get_db()
     rows = conn.execute(
-        "SELECT as_of, portfolio_return_pct, benchmarks_json FROM snapshots "
+        "SELECT as_of, portfolio_return_pct, benchmark_return_pct, benchmarks_json FROM snapshots "
         "WHERE as_of > ? ORDER BY as_of",
         (cutoff,)
     ).fetchall()
@@ -3624,6 +3931,7 @@ def benchmark_comparison(days: int = 90):
 
     series = {
         "portfolio": [],
+        "benchmark": [],
         "msci_world": [],
         "sp500": [],
         "ftse100": [],
@@ -3635,6 +3943,10 @@ def benchmark_comparison(days: int = 90):
         series["portfolio"].append({
             "x": row["as_of"][:10],
             "y": row["portfolio_return_pct"]
+        })
+        series["benchmark"].append({
+            "x": row["as_of"][:10],
+            "y": row["benchmark_return_pct"]
         })
         try:
             bm = json.loads(row["benchmarks_json"] or "{}")
@@ -3703,10 +4015,13 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     d = dict(row)
     # Always advertise the running collector version so HA sensors / dashboards
     # can confirm the add-on actually upgraded after a Supervisor update.
-    d["collector_version"] = "3.0.3"
+    d["collector_version"] = "3.1.0"
     for f in ["positions_json", "benchmarks_json", "drift_json", "momentum_json", "suggested_actions"]:
         key = f.replace("_json", "")
         d[key] = json.loads(d.pop(f) or ("[]" if f == "suggested_actions" else "{}"))
+    twin, bench, ret = d.get("benchmark_twin_value"), d.get("benchmark_return_pct"), d.get("portfolio_return_pct")
+    d["ahead_of_twin"] = round(d["portfolio_value"] - twin, 2) if twin is not None else None
+    d["edge_pct"]      = round(ret - bench, 2) if bench is not None and ret is not None else None
     # Expand v2.3+ metadata bag (weight_mode, risk_score, effective_risk, etc.)
     # into top-level keys so HA sensors and the dashboard can read them.
     meta_raw = d.pop("metadata_json", None)
@@ -3739,14 +4054,15 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
 if __name__ == "__main__":
     init_db()
     _migrate_groups_from_options()
+    rebuild_performance()
     cfg = load_config()
     # HA Supervisor sets INGRESS_PATH env var when ingress is enabled.
     # Passing it as root_path lets FastAPI generate correct absolute URLs
     # and ensures the /groups page works behind the ingress proxy.
     ingress_path = os.getenv("INGRESS_PATH", "")
     log.info(
-    f"Portfolio Collector v3.0.3 — phase={cfg['portfolio_phase']} — "
+    f"Portfolio Collector v3.1.0 — phase={cfg['portfolio_phase']} — "
         f"weight_mode={cfg['weight_mode']} — "
         f"DB: {DB_PATH} — T212: {cfg['t212_base']} — ingress={ingress_path or 'none'}"
     )
-    uvicorn.run(app, host="0.0.0.0", port=PORT, root_path=ingress_path)
+    uvicorn.run(app, host=BIND_HOST, port=PORT, root_path=ingress_path)

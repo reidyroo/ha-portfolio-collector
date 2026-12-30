@@ -16,7 +16,6 @@ build/
 venv/
 
 # Local test data
-tests/
 *.db
 *.sqlite
 

@@ -37,6 +37,14 @@ rest:
           - pie_id
           - execution_mode
           - portfolio_return_pct
+          - money_weighted_return_pct
+          - benchmark_symbol
+          - benchmark_twin_value
+          - net_deposits
+          - pending_cash_changes
+          - pie_shares
+          - holdings_in_pie
+          - executed
           - invested_value
           - cash
           - rebalance_needed
@@ -49,6 +57,47 @@ rest:
         unique_id: portfolio_return
         unit_of_measurement: "%"
         value_template: "{{ value_json.portfolio_return_pct | round(2) }}"
+
+      # Return on your money, given when it was paid in.
+      - name: "Portfolio Money Weighted Return"
+        unique_id: portfolio_money_weighted_return
+        unit_of_measurement: "%"
+        availability: "{{ value_json.money_weighted_return_pct is number }}"
+        value_template: "{{ value_json.money_weighted_return_pct }}"
+
+      - name: "Benchmark Return"
+        unique_id: portfolio_benchmark_return
+        unit_of_measurement: "%"
+        availability: "{{ value_json.benchmark_return_pct is number }}"
+        value_template: "{{ value_json.benchmark_return_pct }}"
+
+      - name: "Portfolio Benchmark Edge"
+        unique_id: portfolio_benchmark_edge
+        unit_of_measurement: "%"
+        availability: "{{ value_json.edge_pct is number }}"
+        value_template: "{{ value_json.edge_pct }}"
+
+      # What the same deposits would be worth in the benchmark.
+      - name: "Benchmark Twin Value"
+        unique_id: portfolio_benchmark_twin_value
+        unit_of_measurement: "GBP"
+        device_class: monetary
+        availability: "{{ value_json.benchmark_twin_value is number }}"
+        value_template: "{{ value_json.benchmark_twin_value }}"
+
+      - name: "Portfolio Ahead of Benchmark"
+        unique_id: portfolio_ahead_of_benchmark
+        unit_of_measurement: "GBP"
+        device_class: monetary
+        availability: "{{ value_json.ahead_of_twin is number }}"
+        value_template: "{{ value_json.ahead_of_twin }}"
+
+      # Value changes that might be deposits, waiting for a yes or no.
+      - name: "Portfolio Unconfirmed Deposits"
+        unique_id: portfolio_unconfirmed_deposits
+        unit_of_measurement: "GBP"
+        availability: "{{ value_json.pending_cash_total is number }}"
+        value_template: "{{ value_json.pending_cash_total }}"
 
       - name: "Portfolio Cash"
         unique_id: portfolio_cash
@@ -205,6 +254,17 @@ input_number:
 
 # ── Template sensors ─────────────────────────────────────────────────────────
 template:
+  - binary_sensor:
+      - name: "Portfolio Deposit Question"
+        unique_id: portfolio_deposit_question
+        icon: mdi:cash-check
+        state: "{{ (state_attr('sensor.portfolio_value', 'pending_cash_changes') or []) | length > 0 }}"
+
+      - name: "Portfolio Holdings In Pie"
+        unique_id: portfolio_holdings_in_pie
+        icon: mdi:chart-pie
+        state: "{{ state_attr('sensor.portfolio_value', 'holdings_in_pie') | int(0) > 0 }}"
+
   - sensor:
       - name: "VIX Regime"
         unique_id: vix_regime
@@ -251,7 +311,7 @@ template:
         unique_id: portfolio_health_return_edge
         unit_of_measurement: "/100"
         state: >
-          {% set alpha = states('sensor.portfolio_alpha_msci') | float(0) %}
+          {% set alpha = states('sensor.portfolio_benchmark_edge') | float(0) %}
           {{ [[0, (alpha * 5 + 50) | round(1)] | max, 100] | min }}
 
       - name: "Portfolio Health Resilience"
@@ -368,12 +428,12 @@ rest_command:
     content_type: "application/json"
     timeout: 120
 
-  # Always target the most recent snapshot.  Using "latest" instead of a
-  # cached sensor as_of attribute avoids approving a stale plan when HA's REST
-  # sensor hasn't repolled since the most recent snapshot landed.
+  # Sends the exact plan shown on the dashboard. The collector refuses it if a
+  # newer plan exists, so you can't approve trades you haven't seen.
   approve_and_execute_rebalance:
     url: >
-      http://localhost:8000/api/approve/latest?execute={{
+      http://localhost:8000/api/approve/{{
+        state_attr('sensor.rebalance_signal', 'as_of') }}?execute={{
         (states('input_boolean.portfolio_live_mode') == 'on') | lower
       }}
     method: POST
@@ -384,6 +444,21 @@ rest_command:
     url: "http://localhost:8000/api/approve/latest?execute=false"
     method: POST
     content_type: "application/json"
+    timeout: 30
+
+  # Answer "was this a deposit?" for the total currently shown.
+  confirm_portfolio_deposits:
+    url: "http://localhost:8000/api/cash-flows/confirm"
+    method: POST
+    content_type: "application/json"
+    payload: '{"expected_total": {{ states("sensor.portfolio_unconfirmed_deposits") | float(0) }}}'
+    timeout: 30
+
+  dismiss_portfolio_deposits:
+    url: "http://localhost:8000/api/cash-flows/dismiss"
+    method: POST
+    content_type: "application/json"
+    payload: '{"expected_total": {{ states("sensor.portfolio_unconfirmed_deposits") | float(0) }}}'
     timeout: 30
 
   reset_rebalance_cooldown:
@@ -495,14 +570,40 @@ automation:
             Live mode: {{ states('input_boolean.portfolio_live_mode') }}.
             Submitting trade instructions to collector.
       - service: rest_command.approve_and_execute_rebalance
-      - delay:
-          seconds: 10
+        response_variable: result
+        continue_on_error: true
+      - service: notify.persistent_notification
+        data:
+          title: >
+            {% if result is not defined %}Rebalance: no answer
+            {% elif result.status == 200 %}Rebalance: result
+            {% else %}Rebalance: not sent{% endif %}
+          message: >
+            {% if result is not defined %}
+            The collector didn't answer in time. Check Trading 212 before trying again.
+            {% else %}
+            {{ result.content.note or result.content.detail }}
+            {% endif %}
       - service: input_boolean.turn_off
         data:
           entity_id: input_boolean.portfolio_trade_approved
       - service: homeassistant.update_entity
         data:
           entity_id: sensor.portfolio_value
+
+  - id: portfolio_unconfirmed_deposit
+    alias: "Portfolio: Ask about a possible deposit"
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.portfolio_deposit_question
+        to: "on"
+    action:
+      - service: notify.persistent_notification
+        data:
+          title: "Was this a deposit?"
+          message: >
+            £{{ states('sensor.portfolio_unconfirmed_deposits') }} isn't explained by
+            price changes. Open Investment Monitor → Overview to confirm.
 
   - id: portfolio_high_vix_alert
     alias: "Portfolio: High VIX warning"
@@ -516,7 +617,8 @@ automation:
           title: "VIX Alert — {{ states('sensor.vix_level') }}"
           message: >
             Market regime: {{ states('sensor.vix_regime') }}.
-            Momentum-based rebalancing is paused until VIX returns below 25.
+            Small rebalances are held back. Above 35, only trades that reduce
+            risk are suggested.
 
   - id: portfolio_risk_score_change
     alias: "Portfolio: Apply risk score when slider moves"
